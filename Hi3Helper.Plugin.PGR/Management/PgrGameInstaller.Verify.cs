@@ -166,12 +166,14 @@ internal partial class PgrGameInstaller
                 progressStateDelegate?.Invoke(InstallProgressState.Download);
 
                 long repairTotalBytes = 0;
+                long repairedBytes = 0;
                 foreach (ValidatedResourceItem item in repairList)
                 {
-                    repairTotalBytes += (long)Math.Min(item.Entry.Size, (ulong)long.MaxValue);
+                    long expectedSize = (long)Math.Min(item.Entry.Size, (ulong)long.MaxValue);
+                    repairTotalBytes += expectedSize;
+                    repairedBytes += GetValidPartialDownloadLength(item.FullPath, expectedSize);
                 }
 
-                long repairedBytes = 0;
                 int repairedCount = 0;
 
                 nint throttleContext = SpeedLimiterService.CreateServiceContext();

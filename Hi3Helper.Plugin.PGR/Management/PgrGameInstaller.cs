@@ -236,15 +236,7 @@ internal partial class PgrGameInstaller : GameInstallerBase, IDisposable
                 continue;
             }
 
-            string partialPath = item.FullPath + PartialDownloadExtension;
-            if (expectedSize > 0 && File.Exists(partialPath))
-            {
-                long partialLen = new FileInfo(partialPath).Length;
-                if (partialLen > 0 && partialLen <= expectedSize)
-                {
-                    downloadedBytes += partialLen;
-                }
-            }
+            downloadedBytes += GetValidPartialDownloadLength(item.FullPath, expectedSize);
 
             itemsToDownload.Add(item);
         }
@@ -563,6 +555,23 @@ internal partial class PgrGameInstaller : GameInstallerBase, IDisposable
             TotalStateToComplete = totalStates
         };
         progressDelegate(in progress);
+    }
+
+    private static long GetValidPartialDownloadLength(string destinationPath, long expectedSize)
+    {
+        if (expectedSize <= 0)
+        {
+            return 0L;
+        }
+
+        string partialPath = destinationPath + PartialDownloadExtension;
+        if (!File.Exists(partialPath))
+        {
+            return 0L;
+        }
+
+        long partialLength = new FileInfo(partialPath).Length;
+        return partialLength > 0 && partialLength <= expectedSize ? partialLength : 0L;
     }
 
     private static void DeleteFileIfExists(string path)

@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Net;
 using System.Net.Http;
@@ -364,5 +365,91 @@ public sealed class VerifyHashCacheAndSafetyTests : IDisposable
 
         gm.IsGameInstalled(out bool installed);
         Assert.False(installed);
+    }
+
+    [Fact]
+    public async Task VerifyAndRepair_WithPreExistingPgrdlPartials_ReportsExactTotalRepairProgress()
+    {
+        await using var server = new MockKuroServer();
+
+        byte[] partialResumedBytes = CreateDeterministicBytes(32 * 1024, 11);
+        byte[] completeValidBytes = CreateDeterministicBytes(24 * 1024, 22);
+        byte[] completeCorruptBytes = CreateDeterministicBytes(16 * 1024, 33);
+
+        string indexJson = $$"""
+            {
+              "default": {
+                "cdnList": [{ "url": "{{server.BaseUri}}", "P": 1000 }],
+                "version": "4.9.0",
+                "resources": "launcher/game/G143/4.9.1/resource.json",
+                "resourcesBasePath": "launcher/game/G143/4.9.1/resources/"
+              }
+            }
+            """;
+
+        string resourceJson = $$"""
+            {
+              "resource": [
+                { "dest": "PGR.exe", "md5": "{{Md5Hex(partialResumedBytes)}}", "size": {{partialResumedBytes.Length}} },
+                { "dest": "PGR_Data/complete.bin", "md5": "{{Md5Hex(completeValidBytes)}}", "size": {{completeValidBytes.Length}} },
+                { "dest": "PGR_Data/corrupt_part.bin", "md5": "{{Md5Hex(completeCorruptBytes)}}", "size": {{completeCorruptBytes.Length}} }
+              ]
+            }
+            """;
+
+        server.MapJson("/launcher/game/G143/50015_TestToken123/index.json", indexJson);
+        server.MapJson("/launcher/game/G143/4.9.1/resource.json", resourceJson);
+        server.MapBytes("/launcher/game/G143/4.9.1/resources/PGR.exe", partialResumedBytes);
+        server.MapBytes("/launcher/game/G143/4.9.1/resources/PGR_Data/complete.bin", completeValidBytes);
+        server.MapBytes("/launcher/game/G143/4.9.1/resources/PGR_Data/corrupt_part.bin", completeCorruptBytes);
+
+        Directory.CreateDirectory(Path.Combine(_gameDir, "PGR_Data"));
+
+        // 1) Partial .pgrdl (12 KiB of 32 KiB) for missing PGR.exe
+        File.WriteAllBytes(Path.Combine(_gameDir, "PGR.exe.pgrdl"), partialResumedBytes[..12288]);
+        // 2) Already-complete valid .pgrdl (24 KiB of 24 KiB) for missing complete.bin
+        File.WriteAllBytes(Path.Combine(_gameDir, "PGR_Data", "complete.bin.pgrdl"), completeValidBytes);
+        // 3) Already-complete corrupt .pgrdl (16 KiB of 16 KiB with bad content) for missing corrupt_part.bin
+        byte[] badPartial = (byte[])completeCorruptBytes.Clone();
+        badPartial[0] ^= 0xFF;
+        File.WriteAllBytes(Path.Combine(_gameDir, "PGR_Data", "corrupt_part.bin.pgrdl"), badPartial);
+
+        using HttpClient http = CreateNoAutoDecompressHttpClient();
+        var store = new PgrPluginSettingsStore(_settingsDir);
+        using var gm = new PgrGameManager(CreateMockRegion(server.BaseUri.ToString()), store, http);
+        gm.SetGamePath(_gameDir);
+
+        using var installer = new PgrGameInstaller(gm, http, _cacheDir);
+
+        var downloadPhaseProgress = new List<InstallProgress>();
+        InstallProgressState currentState = InstallProgressState.Idle;
+
+        VerifyAndRepairResult result = await installer.VerifyAndRepairAsync(
+            (in InstallProgress p) =>
+            {
+                if (currentState == InstallProgressState.Download)
+                {
+                    downloadPhaseProgress.Add(p);
+                }
+            },
+            state => currentState = state,
+            repairCorrupted: true,
+            CancellationToken.None);
+
+        long expectedTotal = partialResumedBytes.Length + completeValidBytes.Length + completeCorruptBytes.Length;
+        Assert.Equal(3, result.MissingOrCorruptedFiles);
+        Assert.Equal(3, result.RepairedFiles);
+        Assert.NotEmpty(downloadPhaseProgress);
+
+        InstallProgress finalDownloadProgress = downloadPhaseProgress[^1];
+        Assert.Equal(expectedTotal, finalDownloadProgress.TotalBytesToDownload);
+        Assert.Equal(expectedTotal, finalDownloadProgress.DownloadedBytes);
+        Assert.Equal(3, finalDownloadProgress.DownloadedCount);
+        Assert.Equal(3, finalDownloadProgress.TotalCountToDownload);
+
+        Assert.Equal(partialResumedBytes, File.ReadAllBytes(Path.Combine(_gameDir, "PGR.exe")));
+        Assert.Equal(completeValidBytes, File.ReadAllBytes(Path.Combine(_gameDir, "PGR_Data", "complete.bin")));
+        Assert.Equal(completeCorruptBytes, File.ReadAllBytes(Path.Combine(_gameDir, "PGR_Data", "corrupt_part.bin")));
+        Assert.Equal(0, server.GetRequestCount("/launcher/game/G143/4.9.1/resources/PGR_Data/complete.bin"));
     }
 }

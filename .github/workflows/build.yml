@@ -1,0 +1,50 @@
+name: Build and Package
+
+on:
+  push:
+    branches: [ main, "feat/**" ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-and-package:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Setup .NET 11 SDK
+        uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '11.0.x'
+          # Add `dotnet-quality: preview` if targeting pre-release .NET 11 channels.
+
+      - name: Restore and run unit tests
+        shell: pwsh
+        run: dotnet test Hi3Helper.Plugin.PGR.sln -c Release
+
+      - name: Publish NativeAOT PGR.dll
+        shell: pwsh
+        run: dotnet publish Hi3Helper.Plugin.PGR/Hi3Helper.Plugin.PGR.csproj -c Release -r win-x64 /p:PublishProfile=ReleasePublish-O1 -o ./publish/Release
+
+      - name: Verify NativeAOT exports
+        shell: pwsh
+        env:
+          PGR_REQUIRE_AOT_DLL: "1"
+        run: dotnet test Hi3Helper.Plugin.PGR.sln -c Release --no-build --filter FullyQualifiedName~NativeAotExportVerificationTests
+
+      - name: Package plugin with Indexer
+        shell: pwsh
+        run: ./scripts/package-plugin.ps1 -PublishProfile ReleasePublish-O1 -OutputDir ./dist
+
+      - name: Upload packaged plugin artifacts
+        uses: actions/upload-artifact@v6
+        with:
+          name: pgr-plugin-win-x64
+          path: |
+            dist/PGR.dll
+            dist/manifest.json
+            dist/*.zip
+          if-no-files-found: error

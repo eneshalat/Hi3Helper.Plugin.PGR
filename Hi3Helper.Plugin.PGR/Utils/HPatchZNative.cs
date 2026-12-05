@@ -39,13 +39,17 @@ internal static unsafe class HPatchZNative
         {
             if (info.MagicType == HDiffMagic.HDiff19 &&
                 HPatch.TryGetDirectoryPatchMetadata(ref info, out DirectoryPatchMetadata dirMeta) &&
+                dirMeta.IsInitialized &&
+                !dirMeta.IsDisposed &&
                 dirMeta.InputPathCountSizeInfoP is not null &&
                 dirMeta.SameFilePathCountSizeInfoP is not null)
             {
                 return dirMeta.InputPathCountSizeInfoP->Size + dirMeta.SameFilePathCountSizeInfoP->Size;
             }
 
-            if (HPatch.TryGetPatchMetadata(ref info, out PatchMetadata patchMeta))
+            if (HPatch.TryGetPatchMetadata(ref info, out PatchMetadata patchMeta) &&
+                patchMeta.IsInitialized &&
+                !patchMeta.IsDisposed)
             {
                 return patchMeta.DiffOldSize;
             }
@@ -197,9 +201,15 @@ internal static unsafe class HPatchZNative
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(diffFilePath);
 
-        if (!HPatch.TryGetPatchMetadata(ref info, out PatchMetadata metadata))
+        if (!HPatch.TryGetPatchMetadata(ref info, out PatchMetadata metadata) ||
+            !metadata.IsInitialized ||
+            metadata.IsDisposed ||
+            metadata.CoverDataSizeP is null ||
+            metadata.RleControlDataSizeP is null ||
+            metadata.RleCodeDataSizeP is null ||
+            metadata.NewDiffDataSizeP is null)
         {
-            throw new InvalidDataException($"Diff file '{diffFilePath}' does not expose patch section metadata.");
+            throw new InvalidDataException($"Diff file '{diffFilePath}' does not expose valid patch section metadata.");
         }
 
         ChunkSizeInfo coverInfo = *metadata.CoverDataSizeP;
@@ -344,6 +354,7 @@ internal static unsafe class HPatchZNative
     {
         const int maxAttempts = 8;
         var quarantinedAllocations = new List<nint>();
+        NullReferenceException? lastNre = null;
 
         try
         {
@@ -360,8 +371,9 @@ internal static unsafe class HPatchZNative
                     // Do not dispose an uninitialized/poisoned struct that may hold stale pointers;
                     // bump heap allocation before retrying.
                 }
-                catch (NullReferenceException) when (attempt + 1 < maxAttempts)
+                catch (NullReferenceException ex)
                 {
+                    lastNre = ex;
                 }
 
                 // Allocate and zero a small unmanaged block to advance past any recycled dirty heap slot.
@@ -369,7 +381,9 @@ internal static unsafe class HPatchZNative
                 quarantinedAllocations.Add((nint)NativeMemory.AllocZeroed((nuint)sizeof(DirectoryPatchMetadata)));
             }
 
-            return HPatch.CreateInstance(diffFilePath, options);
+            throw new InvalidDataException(
+                $"Failed to initialize valid HDiff metadata for '{diffFilePath}' after {maxAttempts} attempts.",
+                lastNre);
         }
         finally
         {

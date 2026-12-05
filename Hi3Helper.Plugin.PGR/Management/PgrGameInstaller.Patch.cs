@@ -292,9 +292,16 @@ internal partial class PgrGameInstaller
                 {
                     throw;
                 }
-                catch (Exception ex) when (ex is HttpRequestException or IOException or InvalidDataException or NotSupportedException or UnauthorizedAccessException or AggregateException)
+                catch (Exception ex) when (ex is HttpRequestException or IOException or InvalidDataException or InvalidOperationException or NotSupportedException or UnauthorizedAccessException or AggregateException)
                 {
-                    TryLogWarning(ex, "Patch group '{0}' failed; scheduling fallback download from resource.json.", group.DiffRelativeKey);
+                    if (HPatchZNative.IsLikelySourceDataMismatch(ex))
+                    {
+                        TryLogWarning(ex, "Patch group '{0}' failed due to source data mismatch; scheduling fallback download from resource.json.", group.DiffRelativeKey);
+                    }
+                    else
+                    {
+                        TryLogWarning(ex, "Patch group '{0}' failed; scheduling fallback download from resource.json.", group.DiffRelativeKey);
+                    }
                 }
 
                 if (!groupSucceeded)
@@ -561,7 +568,7 @@ internal partial class PgrGameInstaller
             expectedOldSize = HPatchZNative.GetExpectedOldSize(stagedDiffPath);
             isDirectoryDiff = HPatchZNative.IsDirectoryDiff(stagedDiffPath);
         }
-        catch (Exception ex) when (ex is IOException or InvalidDataException or NotSupportedException or EndOfStreamException)
+        catch (Exception ex) when (ex is IOException or InvalidDataException or InvalidOperationException or NotSupportedException or EndOfStreamException)
         {
             TryLogWarning(ex, "Corrupt or unreadable HDiff header in '{0}'.", stagedDiffPath);
             return false;

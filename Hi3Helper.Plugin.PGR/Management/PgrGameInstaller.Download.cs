@@ -31,7 +31,7 @@ internal partial class PgrGameInstaller
         Action<long>? onBytesDelta,
         CancellationToken token)
     {
-        ObjectDisposedException.ThrowIf(_disposed != 0, this);
+        EnsureActive();
         ArgumentNullException.ThrowIfNull(cdnRoots);
         ArgumentException.ThrowIfNullOrWhiteSpace(relativeUrl);
         ArgumentException.ThrowIfNullOrWhiteSpace(destinationPath);

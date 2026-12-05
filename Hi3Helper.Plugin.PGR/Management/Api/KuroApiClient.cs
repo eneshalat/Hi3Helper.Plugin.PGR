@@ -47,17 +47,31 @@ internal sealed class KuroApiClient
 {
     private const string OssNoSuchKeyMarker = "<Code>NoSuchKey</Code>";
 
-    private readonly HttpClient _httpClient;
+    private readonly Func<HttpClient> _httpClientProvider;
     private readonly PgrRegionDefinition _region;
     private readonly PgrPluginSettingsStore _settingsStore;
 
     // Caller must configure HttpClient with AutomaticDecompression = DecompressionMethods.None
     // so gzip magic-byte sniffing handles mislabeled octet-stream payloads reliably.
     public KuroApiClient(HttpClient httpClient, PgrRegionDefinition region, PgrPluginSettingsStore settingsStore)
+        : this(
+            CreateSingleClientProvider(httpClient),
+            region,
+            settingsStore)
     {
-        _httpClient = httpClient ?? throw new ArgumentNullException(nameof(httpClient));
+    }
+
+    public KuroApiClient(Func<HttpClient> httpClientProvider, PgrRegionDefinition region, PgrPluginSettingsStore settingsStore)
+    {
+        _httpClientProvider = httpClientProvider ?? throw new ArgumentNullException(nameof(httpClientProvider));
         _region = region ?? throw new ArgumentNullException(nameof(region));
         _settingsStore = settingsStore ?? throw new ArgumentNullException(nameof(settingsStore));
+    }
+
+    private static Func<HttpClient> CreateSingleClientProvider(HttpClient httpClient)
+    {
+        ArgumentNullException.ThrowIfNull(httpClient);
+        return () => httpClient;
     }
 
     public async Task<KuroIndexResponse> FetchGameIndexAsync(CancellationToken token)
@@ -482,9 +496,10 @@ internal sealed class KuroApiClient
 
     private async Task<HttpResponseMessage> SendJsonGetAsync(Uri uri, CancellationToken token)
     {
+        HttpClient httpClient = _httpClientProvider();
         using var request = new HttpRequestMessage(HttpMethod.Get, uri);
         request.Headers.AcceptEncoding.Add(new StringWithQualityHeaderValue("gzip"));
-        return await _httpClient.SendAsync(request, HttpCompletionOption.ResponseContentRead, token).ConfigureAwait(false);
+        return await httpClient.SendAsync(request, HttpCompletionOption.ResponseContentRead, token).ConfigureAwait(false);
     }
 
     private static bool ContainsOssNoSuchKey(byte[] payload)

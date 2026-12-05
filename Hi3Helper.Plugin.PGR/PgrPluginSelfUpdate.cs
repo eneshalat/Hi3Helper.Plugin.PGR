@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Net.Http;
 using System.Runtime.InteropServices.Marshalling;
+using System.Threading;
 using Hi3Helper.Plugin.Core.Update;
 using Hi3Helper.Plugin.Core.Utility;
 using Hi3Helper.Plugin.PGR.Management.Api;
@@ -23,24 +24,21 @@ internal partial class PgrPluginSelfUpdate : PluginSelfUpdateBase, IDisposable
     ];
 
     private readonly PgrPluginSettingsStore _settingsStore;
-    private readonly bool _ownsHttpClient;
-    private HttpClient? _updateHttpClient;
+    private readonly Lock _lifecycleLock = new();
+    private readonly HttpClient? _httpClientOverride;
+    private HttpClient? _ownedUpdateHttpClient;
     private int _disposed;
 
-    internal bool IsInstanceDisposed => System.Threading.Volatile.Read(ref _disposed) != 0;
+    internal bool IsInstanceDisposed => Volatile.Read(ref _disposed) != 0;
 
     public PgrPluginSelfUpdate(PgrPluginSettingsStore? settingsStore = null, HttpClient? httpClientOverride = null)
     {
         _settingsStore = settingsStore ?? new PgrPluginSettingsStore();
-        if (httpClientOverride is not null)
+        _httpClientOverride = httpClientOverride;
+
+        if (_httpClientOverride is null)
         {
-            _updateHttpClient = httpClientOverride;
-            _ownsHttpClient = false;
-        }
-        else
-        {
-            _updateHttpClient = CreateDefaultUpdateHttpClient();
-            _ownsHttpClient = true;
+            _ownedUpdateHttpClient = CreateDefaultUpdateHttpClient();
         }
     }
 
@@ -50,25 +48,32 @@ internal partial class PgrPluginSelfUpdate : PluginSelfUpdateBase, IDisposable
     {
         get
         {
-            HttpClient? client = _updateHttpClient;
-            ObjectDisposedException.ThrowIf(_disposed != 0 || client is null, this);
-            return client;
+            using (_lifecycleLock.EnterScope())
+            {
+                Volatile.Write(ref _disposed, 0);
+                IsDisposed = false;
+                return _httpClientOverride ?? (_ownedUpdateHttpClient ??= CreateDefaultUpdateHttpClient());
+            }
         }
     }
 
     public new void Dispose()
     {
-        if (System.Threading.Interlocked.Exchange(ref _disposed, 1) != 0)
+        using (_lifecycleLock.EnterScope())
         {
-            return;
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            {
+                return;
+            }
+
+            IsDisposed = true;
+            if (_httpClientOverride is null)
+            {
+                _ownedUpdateHttpClient?.Dispose();
+                _ownedUpdateHttpClient = null;
+            }
         }
 
-        if (_ownsHttpClient)
-        {
-            _updateHttpClient?.Dispose();
-        }
-
-        _updateHttpClient = null;
         GC.SuppressFinalize(this);
     }
 

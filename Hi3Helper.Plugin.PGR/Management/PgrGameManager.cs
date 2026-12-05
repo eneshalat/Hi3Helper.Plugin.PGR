@@ -34,9 +34,10 @@ internal partial class PgrGameManager : GameManagerBase, IDisposable
         "kurogame"
     ];
 
-    private readonly bool _ownsHttpClient;
-    private HttpClient? _httpClient;
+    private readonly Func<HttpClient>? _externalHttpClientProvider;
+    private HttpClient? _ownedHttpClient;
     private bool _disposed;
+    private long _disposeEpoch;
     private long _cacheGeneration;
 
     internal bool IsInstanceDisposed
@@ -52,7 +53,7 @@ internal partial class PgrGameManager : GameManagerBase, IDisposable
 
     internal long CacheGeneration => Volatile.Read(ref _cacheGeneration);
 
-    internal HttpClient? CurrentHttpClient => _httpClient;
+    internal HttpClient? CurrentHttpClient => IsInstanceDisposed ? null : GetLiveHttpClient();
 
     internal PgrRegionDefinition Region { get; }
 
@@ -72,32 +73,40 @@ internal partial class PgrGameManager : GameManagerBase, IDisposable
         PgrRegionDefinition region,
         PgrPluginSettingsStore settingsStore,
         HttpClient? httpClientOverride = null)
+        : this(
+            region,
+            settingsStore,
+            httpClientOverride is not null ? () => httpClientOverride : null)
+    {
+    }
+
+    internal PgrGameManager(
+        PgrRegionDefinition region,
+        PgrPluginSettingsStore settingsStore,
+        Func<HttpClient>? httpClientProvider)
     {
         Region = region ?? throw new ArgumentNullException(nameof(region));
         SettingsStore = settingsStore ?? throw new ArgumentNullException(nameof(settingsStore));
+        _externalHttpClientProvider = httpClientProvider;
 
-        if (httpClientOverride is not null)
+        if (_externalHttpClientProvider is null)
         {
-            _httpClient = httpClientOverride;
-            _ownsHttpClient = false;
-        }
-        else
-        {
-            _httpClient = CreateDefaultHttpClient();
-            _ownsHttpClient = true;
+            _ownedHttpClient = CreateDefaultHttpClient();
         }
 
-        ApiClient = new KuroApiClient(_httpClient, Region, SettingsStore);
+        ApiClient = new KuroApiClient(GetLiveHttpClient, Region, SettingsStore);
     }
 
     protected override HttpClient ApiResponseHttpClient
     {
-        get
+        get => GetLiveHttpClient();
+        set
         {
-            ObjectDisposedException.ThrowIf(_disposed || _httpClient is null, this);
-            return _httpClient;
+            using (ThisInstanceLock.EnterScope())
+            {
+                _ownedHttpClient = value;
+            }
         }
-        set => _httpClient = value;
     }
 
     protected override bool IsInstalled =>
@@ -268,12 +277,15 @@ internal partial class PgrGameManager : GameManagerBase, IDisposable
             }
 
             _disposed = true;
-            if (_ownsHttpClient)
+            IsDisposed = true;
+            _disposeEpoch++;
+
+            if (_externalHttpClientProvider is null)
             {
-                _httpClient?.Dispose();
+                _ownedHttpClient?.Dispose();
+                _ownedHttpClient = null;
             }
 
-            _httpClient = null;
             InvalidateCacheUnlocked();
         }
 
@@ -282,9 +294,12 @@ internal partial class PgrGameManager : GameManagerBase, IDisposable
 
     protected override async Task<int> InitAsync(CancellationToken token)
     {
+        long epoch;
         using (ThisInstanceLock.EnterScope())
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
+            _disposed = false;
+            IsDisposed = false;
+            epoch = _disposeEpoch;
             if (CachedIndex is not null)
             {
                 return 0;
@@ -295,7 +310,11 @@ internal partial class PgrGameManager : GameManagerBase, IDisposable
 
         using (ThisInstanceLock.EnterScope())
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_disposeEpoch != epoch)
+            {
+                throw new ObjectDisposedException(GetType().FullName);
+            }
+
             CachedIndex = index;
 
             string[] cdnRoots = KuroApiClient.OrderCdnRoots(index.Default?.CdnList);
@@ -395,6 +414,28 @@ internal partial class PgrGameManager : GameManagerBase, IDisposable
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
         {
             return false;
+        }
+    }
+
+    private HttpClient GetLiveHttpClient()
+    {
+        if (_externalHttpClientProvider is not null)
+        {
+            using (ThisInstanceLock.EnterScope())
+            {
+                _disposed = false;
+                IsDisposed = false;
+            }
+
+            // Invoke provider outside ThisInstanceLock to avoid ChildLock -> PresetLock deadlock.
+            return _externalHttpClientProvider();
+        }
+
+        using (ThisInstanceLock.EnterScope())
+        {
+            _disposed = false;
+            IsDisposed = false;
+            return _ownedHttpClient ??= CreateDefaultHttpClient();
         }
     }
 

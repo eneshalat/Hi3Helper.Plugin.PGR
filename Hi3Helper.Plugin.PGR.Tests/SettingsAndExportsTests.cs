@@ -102,6 +102,8 @@ public sealed class SettingsAndExportsTests : IDisposable
     private sealed class TestableSelfUpdate(PgrPluginSettingsStore store) : PgrPluginSelfUpdate(store)
     {
         public string[] GetConfiguredCdnUrls() => BaseCdnUrlSpan.ToArray();
+
+        public HttpClient GetUpdateHttpClientForTest() => UpdateHttpClient;
     }
 
     [Fact]
@@ -204,7 +206,7 @@ public sealed class SettingsAndExportsTests : IDisposable
     }
 
     [Fact]
-    public async Task PgrPresetConfigBase_Dispose_FreesGameInstallerAndAllComponents()
+    public void PgrPresetConfigBase_Dispose_FreesGameInstallerAndAllComponents()
     {
         var store = new PgrPluginSettingsStore(_settingsDir);
         using HttpClient httpClient = CreateNoAutoDecompressHttpClient();
@@ -221,7 +223,6 @@ public sealed class SettingsAndExportsTests : IDisposable
         Assert.True(gm.IsInstanceDisposed);
         Assert.True(media.IsInstanceDisposed);
         Assert.True(news.IsInstanceDisposed);
-        await Assert.ThrowsAsync<ObjectDisposedException>(() => installer.InitializeAsync(CancellationToken.None));
 
         // Subsequent getters lazily recreate fresh, non-disposed instances for Collapse region/plugin reloads.
         var recreatedInstaller = Assert.IsType<PgrGameInstaller>(preset.GameInstaller);
@@ -646,5 +647,118 @@ public sealed class SettingsAndExportsTests : IDisposable
 
         plugin.Free();
         plugin.Free();
+    }
+
+    [Fact]
+    public async Task CachedComInstances_AcrossCollapseWrapperDisposeAndPresetFree_ReviveAndReinitCleanly()
+    {
+        await using var server = new MockKuroServer();
+        server.MapJson(
+            "/launcher/game/G143/50015_TestToken123/index.json",
+            """
+            {
+              "default": {
+                "cdnList": [{ "url": "https://cdn.example.com/", "P": 1000, "K1": 1, "K2": 1 }],
+                "version": "4.9.0",
+                "resources": "launcher/game/G143/4.9.1/resource.json",
+                "config": { "version": "4.9.0", "size": 2048 }
+              }
+            }
+            """);
+        server.MapJson(
+            "/launcher/launcher/50015_TestToken123/G143/index.json",
+            """{ "functionCode": { "background": "bg1", "backgroundSwitch": 1 } }""");
+        server.MapJson(
+            "/launcher/50015_TestToken123/G143/background/bg1/en.json",
+            """{ "functionSwitch": 1, "backgroundFile": "https://cdn.example.com/bg.mp4", "backgroundFileType": 2, "slogan": "https://cdn.example.com/logo.png" }""");
+        server.MapJson(
+            "/launcher/50015_TestToken123/G143/information/en.json",
+            """
+            {
+              "guidance": {
+                "activity": { "desc": "Events", "contents": [{ "content": "Event 1", "jumpUrl": "https://example.com/e1", "time": "2026-12-01" }] },
+                "notice": { "desc": "Notice", "contents": [] },
+                "news": { "desc": "News", "contents": [] }
+              },
+              "slideshow": []
+            }
+            """);
+
+        var store = new PgrPluginSettingsStore(_settingsDir);
+        store.SavePresetSettings(
+            PgrRegionDefinition.Global.ProfileName,
+            new PgrPresetUserSettings
+            {
+                TokenOverride = "TestToken123",
+                AppIdOverride = "50015",
+                DiscoveryUrlOverride = server.BaseUri.ToString()
+            });
+
+        // Use default preset-owned shared HttpClient (no httpClientOverride), matching live Collapse behavior.
+        using var preset = new PgrGlobalPresetConfig(store);
+
+        // Simulate Collapse PluginPresetConfigWrapper caching each COM wrapper once in backing fields.
+        preset.comGet_GameManager(out IGameManager? cachedGmObj);
+        preset.comGet_LauncherApiMedia(out ILauncherApiMedia? cachedMediaObj);
+        preset.comGet_LauncherApiNews(out ILauncherApiNews? cachedNewsObj);
+        preset.comGet_GameInstaller(out IGameInstaller? cachedInstallerObj);
+
+        var gm = Assert.IsType<PgrGameManager>(cachedGmObj);
+        var media = Assert.IsType<PgrLauncherApiMedia>(cachedMediaObj);
+        var news = Assert.IsType<PgrLauncherApiNews>(cachedNewsObj);
+        var installer = Assert.IsType<PgrGameInstaller>(cachedInstallerObj);
+
+        // Initial load
+        Assert.Equal(0, await gm.InitializeAsync(CancellationToken.None));
+        Assert.Equal(0, await media.InitializeAsync(CancellationToken.None));
+        Assert.Equal(0, await news.InitializeAsync(CancellationToken.None));
+        Assert.Equal(0, await installer.InitializeAsync(CancellationToken.None));
+
+        // Simulate PluginLauncherApiWrapper.Dispose() freeing media + news on region switch.
+        media.Free();
+        news.Free();
+
+        Assert.Equal(0, await gm.InitializeAsync(CancellationToken.None));
+        Assert.Equal(0, await media.InitializeAsync(CancellationToken.None));
+        Assert.Equal(0, await news.InitializeAsync(CancellationToken.None));
+
+        // Simulate PluginPresetConfigWrapper.Dispose() calling preset.Free() (frees all children and disposes _sharedApiHttpClient),
+        // then Collapse re-using the SAME cached COM references on next region load.
+        preset.Free();
+
+        Assert.True(gm.IsInstanceDisposed);
+        Assert.True(media.IsInstanceDisposed);
+        Assert.True(news.IsInstanceDisposed);
+        Assert.True(installer.IsInstanceDisposed);
+
+        Assert.Equal(0, await gm.InitializeAsync(CancellationToken.None));
+        Assert.Equal(0, await media.InitializeAsync(CancellationToken.None));
+        Assert.Equal(0, await news.InitializeAsync(CancellationToken.None));
+        Assert.Equal(0, await installer.InitializeAsync(CancellationToken.None));
+
+        gm.GetApiGameVersion(out GameVersion apiVersion);
+        Assert.Equal(new GameVersion(4, 9, 0), apiVersion);
+
+        long installSize = await installer.GetGameSizeInternalAsync(GameInstallerKind.Install, CancellationToken.None);
+        Assert.Equal(2048L, installSize);
+
+        media.GetBackgroundEntries(out nint bgHandle, out int bgCount, out _, out bool bgAllocated);
+        Assert.True(bgAllocated);
+        Assert.NotEqual(nint.Zero, bgHandle);
+        Assert.Equal(1, bgCount);
+
+        news.GetNewsEntries(out nint newsHandle, out int newsCount, out _, out bool newsAllocated);
+        Assert.True(newsAllocated);
+        Assert.NotEqual(nint.Zero, newsHandle);
+        Assert.Equal(1, newsCount);
+
+        // Verify PgrPluginSelfUpdate also revives with a fresh non-disposed HttpClient after Free().
+        using var selfUpdate = new TestableSelfUpdate(store);
+        HttpClient firstClient = selfUpdate.GetUpdateHttpClientForTest();
+        selfUpdate.Free();
+        Assert.True(selfUpdate.IsInstanceDisposed);
+        HttpClient revivedClient = selfUpdate.GetUpdateHttpClientForTest();
+        Assert.False(selfUpdate.IsInstanceDisposed);
+        Assert.NotSame(firstClient, revivedClient);
     }
 }

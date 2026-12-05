@@ -17,11 +17,12 @@ internal partial class PgrLauncherApiNews : LauncherApiNewsBase, IDisposable
 {
     private readonly PgrRegionDefinition _region;
     private readonly KuroApiClient _apiClient;
-    private readonly bool _ownsHttpClient;
+    private readonly Func<HttpClient>? _externalHttpClientProvider;
 
-    private HttpClient? _httpClient;
+    private HttpClient? _ownedHttpClient;
     private bool _isInitialized;
     private bool _disposed;
+    private long _disposeEpoch;
     private PluginDisposableMemory<LauncherNewsEntry> _newsEntries = PluginDisposableMemory<LauncherNewsEntry>.Empty;
     private PluginDisposableMemory<LauncherCarouselEntry> _carouselEntries = PluginDisposableMemory<LauncherCarouselEntry>.Empty;
     private PluginDisposableMemory<LauncherSocialMediaEntry> _socialMediaEntries = PluginDisposableMemory<LauncherSocialMediaEntry>.Empty;
@@ -30,22 +31,28 @@ internal partial class PgrLauncherApiNews : LauncherApiNewsBase, IDisposable
         PgrRegionDefinition region,
         PgrPluginSettingsStore settingsStore,
         HttpClient? httpClientOverride = null)
+        : this(
+            region,
+            settingsStore,
+            httpClientOverride is not null ? () => httpClientOverride : null)
+    {
+    }
+
+    internal PgrLauncherApiNews(
+        PgrRegionDefinition region,
+        PgrPluginSettingsStore settingsStore,
+        Func<HttpClient>? httpClientProvider)
     {
         _region = region ?? throw new ArgumentNullException(nameof(region));
         ArgumentNullException.ThrowIfNull(settingsStore);
 
-        if (httpClientOverride is not null)
+        _externalHttpClientProvider = httpClientProvider;
+        if (_externalHttpClientProvider is null)
         {
-            _httpClient = httpClientOverride;
-            _ownsHttpClient = false;
-        }
-        else
-        {
-            _httpClient = PgrGameManager.CreateDefaultHttpClient();
-            _ownsHttpClient = true;
+            _ownedHttpClient = PgrGameManager.CreateDefaultHttpClient();
         }
 
-        _apiClient = new KuroApiClient(_httpClient, _region, settingsStore);
+        _apiClient = new KuroApiClient(GetLiveHttpClient, _region, settingsStore);
     }
 
     internal bool IsInstanceDisposed
@@ -59,16 +66,18 @@ internal partial class PgrLauncherApiNews : LauncherApiNewsBase, IDisposable
         }
     }
 
-    internal HttpClient? CurrentHttpClient => _httpClient;
+    internal HttpClient? CurrentHttpClient => IsInstanceDisposed ? null : GetLiveHttpClient();
 
     protected override HttpClient ApiResponseHttpClient
     {
-        get
+        get => GetLiveHttpClient();
+        set
         {
-            ObjectDisposedException.ThrowIf(_disposed || _httpClient is null, this);
-            return _httpClient;
+            using (ThisInstanceLock.EnterScope())
+            {
+                _ownedHttpClient = value;
+            }
         }
-        set => _httpClient = value;
     }
 
     internal Task<int> InitializeAsync(CancellationToken token) => InitAsync(token);
@@ -117,14 +126,15 @@ internal partial class PgrLauncherApiNews : LauncherApiNewsBase, IDisposable
             }
 
             _disposed = true;
+            IsDisposed = true;
+            _disposeEpoch++;
             ResetStateUnlocked();
 
-            if (_ownsHttpClient)
+            if (_externalHttpClientProvider is null)
             {
-                _httpClient?.Dispose();
+                _ownedHttpClient?.Dispose();
+                _ownedHttpClient = null;
             }
-
-            _httpClient = null;
         }
 
         GC.SuppressFinalize(this);
@@ -132,9 +142,12 @@ internal partial class PgrLauncherApiNews : LauncherApiNewsBase, IDisposable
 
     protected override async Task<int> InitAsync(CancellationToken token)
     {
+        long epoch;
         using (ThisInstanceLock.EnterScope())
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
+            _disposed = false;
+            IsDisposed = false;
+            epoch = _disposeEpoch;
             if (_isInitialized)
             {
                 return 0;
@@ -145,7 +158,10 @@ internal partial class PgrLauncherApiNews : LauncherApiNewsBase, IDisposable
 
         using (ThisInstanceLock.EnterScope())
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_disposeEpoch != epoch)
+            {
+                throw new ObjectDisposedException(GetType().FullName);
+            }
 
             PluginDisposableMemory<LauncherNewsEntry> nextNews = AllocateNewsEntries(info?.Guidance);
             PluginDisposableMemory<LauncherCarouselEntry> nextCarousel;
@@ -335,6 +351,28 @@ internal partial class PgrLauncherApiNews : LauncherApiNewsBase, IDisposable
         {
             PgrLauncherApiMedia.FreeDisposableMemory(ref memory);
             throw;
+        }
+    }
+
+    private HttpClient GetLiveHttpClient()
+    {
+        if (_externalHttpClientProvider is not null)
+        {
+            using (ThisInstanceLock.EnterScope())
+            {
+                _disposed = false;
+                IsDisposed = false;
+            }
+
+            // Invoke provider outside ThisInstanceLock to avoid ChildLock -> PresetLock deadlock.
+            return _externalHttpClientProvider();
+        }
+
+        using (ThisInstanceLock.EnterScope())
+        {
+            _disposed = false;
+            IsDisposed = false;
+            return _ownedHttpClient ??= PgrGameManager.CreateDefaultHttpClient();
         }
     }
 

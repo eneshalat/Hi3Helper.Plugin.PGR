@@ -227,6 +227,15 @@ internal abstract partial class PgrPresetConfigBase : PluginPresetConfigBase, ID
         GC.SuppressFinalize(this);
     }
 
+    internal HttpClient GetOrCreateSharedApiHttpClient()
+    {
+        using (ThisInstanceLock.EnterScope())
+        {
+            IsDisposed = false;
+            return GetOrCreateSharedApiHttpClientUnlocked();
+        }
+    }
+
     private HttpClient GetOrCreateSharedApiHttpClientUnlocked() =>
         _httpClientOverride ?? (_sharedApiHttpClient ??= PgrGameManager.CreateDefaultHttpClient());
 
@@ -235,7 +244,7 @@ internal abstract partial class PgrPresetConfigBase : PluginPresetConfigBase, ID
         IsDisposed = false;
         if (_launcherApiMedia is null || (_launcherApiMedia is PgrLauncherApiMedia media && media.IsInstanceDisposed))
         {
-            _typedLauncherApiMedia = new PgrLauncherApiMedia(Region, SettingsStore, GetOrCreateSharedApiHttpClientUnlocked());
+            _typedLauncherApiMedia = new PgrLauncherApiMedia(Region, SettingsStore, GetOrCreateSharedApiHttpClient);
             _launcherApiMedia = _typedLauncherApiMedia;
         }
 
@@ -247,7 +256,7 @@ internal abstract partial class PgrPresetConfigBase : PluginPresetConfigBase, ID
         IsDisposed = false;
         if (_launcherApiNews is null || (_launcherApiNews is PgrLauncherApiNews news && news.IsInstanceDisposed))
         {
-            _typedLauncherApiNews = new PgrLauncherApiNews(Region, SettingsStore, GetOrCreateSharedApiHttpClientUnlocked());
+            _typedLauncherApiNews = new PgrLauncherApiNews(Region, SettingsStore, GetOrCreateSharedApiHttpClient);
             _launcherApiNews = _typedLauncherApiNews;
         }
 
@@ -259,12 +268,12 @@ internal abstract partial class PgrPresetConfigBase : PluginPresetConfigBase, ID
         IsDisposed = false;
         if (_gameManager is null || (_gameManager is PgrGameManager gm && gm.IsInstanceDisposed))
         {
-            _typedGameManager = new PgrGameManager(Region, SettingsStore, GetOrCreateSharedApiHttpClientUnlocked());
+            _typedGameManager = new PgrGameManager(Region, SettingsStore, GetOrCreateSharedApiHttpClient);
             _gameManager = _typedGameManager;
             return _typedGameManager;
         }
 
-        return _typedGameManager ??= new PgrGameManager(Region, SettingsStore, GetOrCreateSharedApiHttpClientUnlocked());
+        return _typedGameManager ??= new PgrGameManager(Region, SettingsStore, GetOrCreateSharedApiHttpClient);
     }
 
     private IGameInstaller EnsureGameInstallerUnlocked()

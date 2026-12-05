@@ -28,7 +28,7 @@ internal partial class PgrGameInstaller
         bool repairCorrupted,
         CancellationToken token)
     {
-        ObjectDisposedException.ThrowIf(_disposed != 0, this);
+        EnsureActive();
 
         string installDir = EnsureAndGetGamePath();
         progressStateDelegate?.Invoke(InstallProgressState.Preparing);

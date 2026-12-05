@@ -42,9 +42,10 @@ internal partial class PgrGameInstaller : GameInstallerBase, IDisposable
 
     private readonly PgrGameManager _gameManager;
     private readonly PgrFileHashCache _hashCache;
-    private readonly bool _ownsHttpClient;
+    private readonly Lock _lifecycleLock = new();
     private readonly Lock _resourceCacheLock = new();
-    private HttpClient? _downloadHttpClient;
+    private readonly HttpClient? _downloadHttpClientOverride;
+    private HttpClient? _ownedDownloadHttpClient;
     private CachedChannelResourceManifest? _cachedChannelResources;
     private int _disposed;
 
@@ -68,16 +69,11 @@ internal partial class PgrGameInstaller : GameInstallerBase, IDisposable
     {
         _gameManager = gameManager ?? throw new ArgumentNullException(nameof(gameManager));
         _hashCache = new PgrFileHashCache(gameManager.Region.ProfileName, cacheDirOverride);
+        _downloadHttpClientOverride = downloadHttpClientOverride;
 
-        if (downloadHttpClientOverride is not null)
+        if (_downloadHttpClientOverride is null)
         {
-            _downloadHttpClient = downloadHttpClientOverride;
-            _ownsHttpClient = false;
-        }
-        else
-        {
-            _downloadHttpClient = PgrGameManager.CreateDefaultHttpClient();
-            _ownsHttpClient = true;
+            _ownedDownloadHttpClient = PgrGameManager.CreateDefaultHttpClient();
         }
     }
 
@@ -111,7 +107,7 @@ internal partial class PgrGameInstaller : GameInstallerBase, IDisposable
 
     protected override async Task<int> InitAsync(CancellationToken token)
     {
-        ObjectDisposedException.ThrowIf(_disposed != 0, this);
+        EnsureActive();
 
         await _gameManager.InitializeAsync(token).ConfigureAwait(false);
         _hashCache.Load();
@@ -120,7 +116,7 @@ internal partial class PgrGameInstaller : GameInstallerBase, IDisposable
 
     protected override async Task<long> GetGameSizeAsyncInner(GameInstallerKind gameInstallerKind, CancellationToken token)
     {
-        ObjectDisposedException.ThrowIf(_disposed != 0, this);
+        EnsureActive();
         await InitAsync(token).ConfigureAwait(false);
 
         switch (gameInstallerKind)
@@ -165,7 +161,7 @@ internal partial class PgrGameInstaller : GameInstallerBase, IDisposable
 
     protected override async Task<long> GetGameDownloadedSizeAsyncInner(GameInstallerKind gameInstallerKind, CancellationToken token)
     {
-        ObjectDisposedException.ThrowIf(_disposed != 0, this);
+        EnsureActive();
         await InitAsync(token).ConfigureAwait(false);
 
         _gameManager.GetGamePath(out string? installDir);
@@ -253,7 +249,7 @@ internal partial class PgrGameInstaller : GameInstallerBase, IDisposable
         InstallProgressStateDelegate? progressStateDelegate,
         CancellationToken token)
     {
-        ObjectDisposedException.ThrowIf(_disposed != 0, this);
+        EnsureActive();
 
         string installDir = EnsureAndGetGamePath();
         progressStateDelegate?.Invoke(InstallProgressState.Preparing);
@@ -431,7 +427,7 @@ internal partial class PgrGameInstaller : GameInstallerBase, IDisposable
 
     protected override async Task UninstallAsyncInner(CancellationToken token)
     {
-        ObjectDisposedException.ThrowIf(_disposed != 0, this);
+        EnsureActive();
         token.ThrowIfCancellationRequested();
 
         _gameManager.GetGamePath(out string? rawInstallDir);
@@ -528,17 +524,21 @@ internal partial class PgrGameInstaller : GameInstallerBase, IDisposable
 
     public override void Dispose()
     {
-        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        using (_lifecycleLock.EnterScope())
         {
-            return;
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            {
+                return;
+            }
+
+            IsDisposed = true;
+            if (_downloadHttpClientOverride is null)
+            {
+                _ownedDownloadHttpClient?.Dispose();
+                _ownedDownloadHttpClient = null;
+            }
         }
 
-        if (_ownsHttpClient)
-        {
-            _downloadHttpClient?.Dispose();
-        }
-
-        _downloadHttpClient = null;
         InvalidateResourceCache();
         GC.SuppressFinalize(this);
     }
@@ -551,11 +551,23 @@ internal partial class PgrGameInstaller : GameInstallerBase, IDisposable
         }
     }
 
+    private void EnsureActive()
+    {
+        using (_lifecycleLock.EnterScope())
+        {
+            Volatile.Write(ref _disposed, 0);
+            IsDisposed = false;
+        }
+    }
+
     private HttpClient GetDownloadHttpClient()
     {
-        HttpClient? client = _downloadHttpClient;
-        ObjectDisposedException.ThrowIf(_disposed != 0 || client is null, this);
-        return client;
+        using (_lifecycleLock.EnterScope())
+        {
+            Volatile.Write(ref _disposed, 0);
+            IsDisposed = false;
+            return _downloadHttpClientOverride ?? (_ownedDownloadHttpClient ??= PgrGameManager.CreateDefaultHttpClient());
+        }
     }
 
     private async Task<(IReadOnlyList<string> CdnRoots, string BasePath, List<ValidatedResourceItem> Items)>

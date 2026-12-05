@@ -626,28 +626,71 @@ public sealed class GameManagerAndMediaNewsTests : IDisposable
     }
 
     [Fact]
-    public async Task InitAsync_DisposedBeforeOrDuringAwait_ThrowsObjectDisposedAndLeaksNoState()
+    public async Task InitAsync_RevivesAfterSequentialFree_AndGuardsMidAwaitDispose()
     {
+        await using var server = new MockKuroServer();
+        server.MapJson(
+            "/launcher/game/G143/50015_TestToken123/index.json",
+            Index490With491ResourcesJson);
+        server.MapJson(
+            "/launcher/launcher/50015_TestToken123/G143/index.json",
+            """{ "functionCode": { "background": "bg1" } }""");
+        server.MapJson(
+            "/launcher/50015_TestToken123/G143/background/bg1/en.json",
+            """{ "backgroundFile": "https://cdn.example.com/bg.png", "backgroundFileType": 1, "slogan": "https://cdn.example.com/logo.png" }""");
+        server.MapJson(
+            "/launcher/50015_TestToken123/G143/information/en.json",
+            """{ "slideshow": [{ "url": "https://cdn.example.com/s.png", "jumpUrl": "https://example.com", "carouselNotes": "B" }] }""");
+
         var store = new PgrPluginSettingsStore(_settingsDir);
-        PgrRegionDefinition region = CreateMockRegion("https://delayed.example.invalid");
+        PgrRegionDefinition liveRegion = CreateMockRegion(server.BaseUri.ToString());
 
-        // 1. Disposed before InitAsync
-        using (var http = CreateNoAutoDecompressHttpClient())
+        // 1. Sequential Dispose()/Free() before InitAsync revives cleanly (including standalone self-owned HttpClients).
+        using (var gmSelfOwned = new PgrGameManager(liveRegion, store))
+        using (var mediaSelfOwned = new PgrLauncherApiMedia(liveRegion, store))
+        using (var newsSelfOwned = new PgrLauncherApiNews(liveRegion, store))
         {
-            var gmBefore = new PgrGameManager(region, store, http);
-            gmBefore.Dispose();
-            await Assert.ThrowsAsync<ObjectDisposedException>(() => gmBefore.InitializeAsync(CancellationToken.None));
+            gmSelfOwned.Free();
+            mediaSelfOwned.Free();
+            newsSelfOwned.Free();
 
-            var mediaBefore = new PgrLauncherApiMedia(region, store, http);
-            mediaBefore.Dispose();
-            await Assert.ThrowsAsync<ObjectDisposedException>(() => mediaBefore.InitializeAsync(CancellationToken.None));
+            Assert.True(gmSelfOwned.IsInstanceDisposed);
+            Assert.True(mediaSelfOwned.IsInstanceDisposed);
+            Assert.True(newsSelfOwned.IsInstanceDisposed);
 
-            var newsBefore = new PgrLauncherApiNews(region, store, http);
-            newsBefore.Dispose();
-            await Assert.ThrowsAsync<ObjectDisposedException>(() => newsBefore.InitializeAsync(CancellationToken.None));
+            Assert.Equal(0, await gmSelfOwned.InitializeAsync(CancellationToken.None));
+            Assert.Equal(0, await mediaSelfOwned.InitializeAsync(CancellationToken.None));
+            Assert.Equal(0, await newsSelfOwned.InitializeAsync(CancellationToken.None));
+
+            Assert.False(gmSelfOwned.IsInstanceDisposed);
+            Assert.False(mediaSelfOwned.IsInstanceDisposed);
+            Assert.False(newsSelfOwned.IsInstanceDisposed);
+            Assert.NotNull(gmSelfOwned.CachedIndex);
+
+            mediaSelfOwned.GetBackgroundEntries(out nint bgH1, out int bgC1, out _, out bool bgA1);
+            Assert.True(bgA1);
+            Assert.NotEqual(nint.Zero, bgH1);
+            Assert.Equal(1, bgC1);
+
+            newsSelfOwned.GetCarouselEntries(out nint carH1, out int carC1, out _, out bool carA1);
+            Assert.True(carA1);
+            Assert.NotEqual(nint.Zero, carH1);
+            Assert.Equal(1, carC1);
+
+            // Second Free() -> InitAsync() cycle
+            gmSelfOwned.Free();
+            mediaSelfOwned.Free();
+            newsSelfOwned.Free();
+
+            Assert.Equal(0, await gmSelfOwned.InitializeAsync(CancellationToken.None));
+            Assert.Equal(0, await mediaSelfOwned.InitializeAsync(CancellationToken.None));
+            Assert.Equal(0, await newsSelfOwned.InitializeAsync(CancellationToken.None));
         }
 
-        // 2. Disposed mid-await during InitAsync
+        // 2. Disposed mid-await during InitAsync: aborts with ObjectDisposedException and leaks no state,
+        //    and a subsequent fresh InitAsync call on the same instance succeeds cleanly.
+        PgrRegionDefinition region = CreateMockRegion("https://delayed.example.invalid");
+
         var gmGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var gmReached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var gmHandler = new GateHttpMessageHandler(async (req, _) =>
@@ -660,13 +703,15 @@ public sealed class GameManagerAndMediaNewsTests : IDisposable
             };
         });
         using var gmHttp = new HttpClient(gmHandler);
-        var gm = new PgrGameManager(region, store, gmHttp);
+        using var gm = new PgrGameManager(region, store, gmHttp);
         Task<int> gmTask = gm.InitializeAsync(CancellationToken.None);
         await gmReached.Task;
         gm.Dispose();
         gmGate.SetResult();
         await Assert.ThrowsAsync<ObjectDisposedException>(() => gmTask);
         Assert.Null(gm.CachedIndex);
+        Assert.Equal(0, await gm.InitializeAsync(CancellationToken.None));
+        Assert.NotNull(gm.CachedIndex);
 
         var mediaGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var mediaReached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -688,7 +733,7 @@ public sealed class GameManagerAndMediaNewsTests : IDisposable
             };
         });
         using var mediaHttp = new HttpClient(mediaHandler);
-        var media = new PgrLauncherApiMedia(region, store, mediaHttp);
+        using var media = new PgrLauncherApiMedia(region, store, mediaHttp);
         Task<int> mediaTask = media.InitializeAsync(CancellationToken.None);
         await mediaReached.Task;
         media.Dispose();
@@ -698,6 +743,11 @@ public sealed class GameManagerAndMediaNewsTests : IDisposable
         Assert.False(bgAllocated);
         Assert.Equal(nint.Zero, bgHandle);
         Assert.Equal(0, bgCount);
+        Assert.Equal(0, await media.InitializeAsync(CancellationToken.None));
+        media.GetBackgroundEntries(out nint bgHandle2, out int bgCount2, out _, out bool bgAllocated2);
+        Assert.True(bgAllocated2);
+        Assert.NotEqual(nint.Zero, bgHandle2);
+        Assert.Equal(1, bgCount2);
 
         var newsGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var newsReached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -711,7 +761,7 @@ public sealed class GameManagerAndMediaNewsTests : IDisposable
             };
         });
         using var newsHttp = new HttpClient(newsHandler);
-        var news = new PgrLauncherApiNews(region, store, newsHttp);
+        using var news = new PgrLauncherApiNews(region, store, newsHttp);
         Task<int> newsTask = news.InitializeAsync(CancellationToken.None);
         await newsReached.Task;
         news.Dispose();
@@ -725,6 +775,15 @@ public sealed class GameManagerAndMediaNewsTests : IDisposable
         Assert.False(socAllocated);
         Assert.Equal(nint.Zero, socHandle);
         Assert.Equal(0, socCount);
+        Assert.Equal(0, await news.InitializeAsync(CancellationToken.None));
+        news.GetCarouselEntries(out nint carHandle2, out int carCount2, out _, out bool carAllocated2);
+        news.GetSocialMediaEntries(out nint socHandle2, out int socCount2, out _, out bool socAllocated2);
+        Assert.True(carAllocated2);
+        Assert.NotEqual(nint.Zero, carHandle2);
+        Assert.Equal(1, carCount2);
+        Assert.True(socAllocated2);
+        Assert.NotEqual(nint.Zero, socHandle2);
+        Assert.Equal(2, socCount2);
     }
 
     private sealed class GateHttpMessageHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> responder) : HttpMessageHandler

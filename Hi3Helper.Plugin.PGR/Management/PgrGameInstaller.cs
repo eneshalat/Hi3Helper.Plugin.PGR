@@ -1,0 +1,625 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Net.Http;
+using System.Runtime.InteropServices.Marshalling;
+using System.Threading;
+using System.Threading.Tasks;
+using Hi3Helper.Plugin.Core;
+using Hi3Helper.Plugin.Core.Management;
+using Hi3Helper.Plugin.Core.Utility;
+using Hi3Helper.Plugin.PGR.Management.Api;
+using Hi3Helper.Plugin.PGR.Utils;
+using Microsoft.Extensions.Logging;
+
+namespace Hi3Helper.Plugin.PGR.Management;
+
+[GeneratedComClass]
+internal partial class PgrGameInstaller : GameInstallerBase, IDisposable
+{
+    private const string EmptyFileMd5 = "d41d8cd98f00b204e9800998ecf8427e";
+    private const string PartialDownloadExtension = ".pgrdl";
+
+    private static readonly string[] KnownGameLayoutFiles =
+    [
+        "PGR.exe",
+        "version.json",
+        "launcherDownloadConfig.json",
+        "baselib.dll",
+        "GameAssembly.dll",
+        "PGRBase.dll",
+        "UnityPlayer.dll"
+    ];
+
+    private static readonly string[] KnownGameLayoutDirectories =
+    [
+        "PGR_Data",
+        "AntiCheatExpert",
+        ".pgr_predownload",
+        ".pgr_patch_tmp"
+    ];
+
+    private readonly PgrGameManager _gameManager;
+    private readonly PgrFileHashCache _hashCache;
+    private readonly bool _ownsHttpClient;
+    private HttpClient? _downloadHttpClient;
+    private int _disposed;
+
+    public PgrGameInstaller(
+        PgrGameManager gameManager,
+        HttpClient? downloadHttpClientOverride = null,
+        string? cacheDirOverride = null)
+        : base(gameManager)
+    {
+        _gameManager = gameManager ?? throw new ArgumentNullException(nameof(gameManager));
+        _hashCache = new PgrFileHashCache(gameManager.Region.ProfileName, cacheDirOverride);
+
+        if (downloadHttpClientOverride is not null)
+        {
+            _downloadHttpClient = downloadHttpClientOverride;
+            _ownsHttpClient = false;
+        }
+        else
+        {
+            _downloadHttpClient = PgrGameManager.CreateDefaultHttpClient();
+            _ownsHttpClient = true;
+        }
+    }
+
+    internal Task<int> InitializeAsync(CancellationToken token) => InitAsync(token);
+
+    internal Task<long> GetGameSizeInternalAsync(GameInstallerKind kind, CancellationToken token) =>
+        GetGameSizeAsyncInner(kind, token);
+
+    internal Task<long> GetGameDownloadedSizeInternalAsync(GameInstallerKind kind, CancellationToken token) =>
+        GetGameDownloadedSizeAsyncInner(kind, token);
+
+    internal Task StartInstallInternalAsync(
+        InstallProgressDelegate? progressDelegate,
+        InstallProgressStateDelegate? progressStateDelegate,
+        CancellationToken token) =>
+        StartInstallAsyncInner(progressDelegate, progressStateDelegate, token);
+
+    internal Task StartUpdateInternalAsync(
+        InstallProgressDelegate? progressDelegate,
+        InstallProgressStateDelegate? progressStateDelegate,
+        CancellationToken token) =>
+        StartUpdateAsyncInner(progressDelegate, progressStateDelegate, token);
+
+    internal Task StartPreloadInternalAsync(
+        InstallProgressDelegate? progressDelegate,
+        InstallProgressStateDelegate? progressStateDelegate,
+        CancellationToken token) =>
+        StartPreloadAsyncInner(progressDelegate, progressStateDelegate, token);
+
+    internal Task UninstallInternalAsync(CancellationToken token) => UninstallAsyncInner(token);
+
+    protected override async Task<int> InitAsync(CancellationToken token)
+    {
+        ObjectDisposedException.ThrowIf(_disposed != 0, this);
+
+        await _gameManager.InitializeAsync(token).ConfigureAwait(false);
+        _hashCache.Load();
+        return 0;
+    }
+
+    protected override async Task<long> GetGameSizeAsyncInner(GameInstallerKind gameInstallerKind, CancellationToken token)
+    {
+        ObjectDisposedException.ThrowIf(_disposed != 0, this);
+        await InitAsync(token).ConfigureAwait(false);
+
+        switch (gameInstallerKind)
+        {
+            case GameInstallerKind.Install:
+            {
+                (_, _, List<ValidatedResourceItem> items) = await LoadAndValidateChannelResourcesAsync(
+                    installDir: null,
+                    preload: false,
+                    token).ConfigureAwait(false);
+                return SumEntrySizes(items);
+            }
+            case GameInstallerKind.Update:
+            {
+                _gameManager.GetCurrentGameVersion(out GameVersion currentVersion);
+                KuroGameConfigRef? patchConfig = _gameManager.FindPatchConfigForVersion(currentVersion, preload: false);
+                if (patchConfig is not null && patchConfig.Size > 0)
+                {
+                    return (long)Math.Min(patchConfig.Size, (ulong)long.MaxValue);
+                }
+
+                (_, _, List<ValidatedResourceItem> items) = await LoadAndValidateChannelResourcesAsync(
+                    installDir: null,
+                    preload: false,
+                    token).ConfigureAwait(false);
+                return SumEntrySizes(items);
+            }
+            case GameInstallerKind.Preload:
+            {
+                KuroChannelConfig? preloadChannel = _gameManager.CachedIndex?.Predownload;
+                return preloadChannel?.Config is not null
+                    ? (long)Math.Min(preloadChannel.Config.Size, (ulong)long.MaxValue)
+                    : 0L;
+            }
+            default:
+                return 0L;
+        }
+    }
+
+    protected override async Task<long> GetGameDownloadedSizeAsyncInner(GameInstallerKind gameInstallerKind, CancellationToken token)
+    {
+        ObjectDisposedException.ThrowIf(_disposed != 0, this);
+        await InitAsync(token).ConfigureAwait(false);
+
+        _gameManager.GetGamePath(out string? installDir);
+        if (string.IsNullOrWhiteSpace(installDir) || !Directory.Exists(installDir))
+        {
+            return 0L;
+        }
+
+        if (gameInstallerKind is not (GameInstallerKind.Install or GameInstallerKind.Update))
+        {
+            return 0L;
+        }
+
+        (_, _, List<ValidatedResourceItem> items) = await LoadAndValidateChannelResourcesAsync(
+            installDir,
+            preload: false,
+            token).ConfigureAwait(false);
+
+        long total = 0;
+        foreach (ValidatedResourceItem item in items)
+        {
+            token.ThrowIfCancellationRequested();
+
+            long expectedSize = (long)Math.Min(item.Entry.Size, (ulong)long.MaxValue);
+            if (expectedSize <= 0)
+            {
+                continue;
+            }
+
+            if (File.Exists(item.FullPath))
+            {
+                var fi = new FileInfo(item.FullPath);
+                if (fi.Length == expectedSize)
+                {
+                    total += expectedSize;
+                    continue;
+                }
+            }
+
+            string partialPath = item.FullPath + PartialDownloadExtension;
+            if (File.Exists(partialPath))
+            {
+                var pfi = new FileInfo(partialPath);
+                total += Math.Min(pfi.Length, expectedSize);
+            }
+        }
+
+        return total;
+    }
+
+    protected override async Task StartInstallAsyncInner(
+        InstallProgressDelegate? progressDelegate,
+        InstallProgressStateDelegate? progressStateDelegate,
+        CancellationToken token)
+    {
+        ObjectDisposedException.ThrowIf(_disposed != 0, this);
+
+        string installDir = EnsureAndGetGamePath();
+        progressStateDelegate?.Invoke(InstallProgressState.Preparing);
+
+        await InitAsync(token).ConfigureAwait(false);
+
+        (IReadOnlyList<string> cdnRoots, string basePath, List<ValidatedResourceItem> items) =
+            await LoadAndValidateChannelResourcesAsync(installDir, preload: false, token).ConfigureAwait(false);
+
+        Directory.CreateDirectory(installDir);
+
+        long totalBytes = SumEntrySizes(items);
+        int totalCount = items.Count;
+        long downloadedBytes = 0;
+        int downloadedCount = 0;
+
+        progressStateDelegate?.Invoke(InstallProgressState.Verify);
+
+        var itemsToDownload = new List<ValidatedResourceItem>();
+        foreach (ValidatedResourceItem item in items)
+        {
+            token.ThrowIfCancellationRequested();
+
+            long expectedSize = (long)Math.Min(item.Entry.Size, (ulong)long.MaxValue);
+            if (await IsExistingFileValidAsync(item.RelativeKey, item.FullPath, expectedSize, item.Entry.Md5, token).ConfigureAwait(false))
+            {
+                downloadedBytes += expectedSize;
+                downloadedCount++;
+                ReportProgress(progressDelegate, downloadedBytes, totalBytes, downloadedCount, totalCount, 1, 2);
+                continue;
+            }
+
+            string partialPath = item.FullPath + PartialDownloadExtension;
+            if (expectedSize > 0 && File.Exists(partialPath))
+            {
+                long partialLen = new FileInfo(partialPath).Length;
+                if (partialLen > 0 && partialLen <= expectedSize)
+                {
+                    downloadedBytes += partialLen;
+                }
+            }
+
+            itemsToDownload.Add(item);
+        }
+
+        if (itemsToDownload.Count > 0)
+        {
+            progressStateDelegate?.Invoke(InstallProgressState.Download);
+
+            nint throttleContext = SpeedLimiterService.CreateServiceContext();
+            try
+            {
+                foreach (ValidatedResourceItem item in itemsToDownload)
+                {
+                    token.ThrowIfCancellationRequested();
+
+                    long expectedSize = (long)Math.Min(item.Entry.Size, (ulong)long.MaxValue);
+                    string relativeUrl = ResolveEntryRelativeUrl(basePath, item.RelativeKey, item.Entry.FromFolder);
+
+                    await DownloadFileWithResumeAsync(
+                        cdnRoots,
+                        relativeUrl,
+                        item.FullPath,
+                        expectedSize,
+                        item.Entry.Md5,
+                        item.Entry.ChunkInfos,
+                        throttleContext,
+                        delta =>
+                        {
+                            long updated = Interlocked.Add(ref downloadedBytes, delta);
+                            long clamped = Math.Clamp(updated, 0L, totalBytes);
+                            ReportProgress(progressDelegate, clamped, totalBytes, downloadedCount, totalCount, 2, 2);
+                        },
+                        token).ConfigureAwait(false);
+
+                    var fi = new FileInfo(item.FullPath);
+                    string verifiedMd5 = !string.IsNullOrWhiteSpace(item.Entry.Md5)
+                        ? item.Entry.Md5.Trim().ToLowerInvariant()
+                        : await ComputeFileMd5HexAsync(item.FullPath, token).ConfigureAwait(false);
+                    _hashCache.SetVerifiedMd5(item.RelativeKey, fi.Length, fi.LastWriteTimeUtc.Ticks, verifiedMd5);
+
+                    downloadedCount++;
+                    ReportProgress(progressDelegate, Math.Clamp(Volatile.Read(ref downloadedBytes), 0L, totalBytes), totalBytes, downloadedCount, totalCount, 2, 2);
+                }
+            }
+            finally
+            {
+                SpeedLimiterService.FreeServiceContext(throttleContext);
+            }
+        }
+
+        _hashCache.Save();
+        FinalizeInstalledVersionConfig(installDir);
+
+        ReportProgress(progressDelegate, totalBytes, totalBytes, totalCount, totalCount, 2, 2);
+        progressStateDelegate?.Invoke(InstallProgressState.Completed);
+    }
+
+    protected override Task StartUpdateAsyncInner(
+        InstallProgressDelegate? progressDelegate,
+        InstallProgressStateDelegate? progressStateDelegate,
+        CancellationToken token)
+    {
+        return StartInstallAsyncInner(progressDelegate, progressStateDelegate, token);
+    }
+
+    protected override Task StartPreloadAsyncInner(
+        InstallProgressDelegate? progressDelegate,
+        InstallProgressStateDelegate? progressStateDelegate,
+        CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        return Task.CompletedTask;
+    }
+
+    protected override async Task UninstallAsyncInner(CancellationToken token)
+    {
+        ObjectDisposedException.ThrowIf(_disposed != 0, this);
+        token.ThrowIfCancellationRequested();
+
+        _gameManager.GetGamePath(out string? rawInstallDir);
+        if (string.IsNullOrWhiteSpace(rawInstallDir) || !Directory.Exists(rawInstallDir))
+        {
+            return;
+        }
+
+        string installDir = Path.GetFullPath(rawInstallDir);
+        _hashCache.Load();
+
+        var relativeTargetsToDelete = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (string cachedKey in _hashCache.GetAllTrackedKeys())
+        {
+            relativeTargetsToDelete.Add(cachedKey);
+        }
+
+        // Best-effort manifest lookup only if index is already cached; never fail offline uninstall.
+        if (_gameManager.CachedIndex?.Default?.Resources is not null && _gameManager.ActiveCdnRoots.Count > 0)
+        {
+            try
+            {
+                KuroResourceIndex resourceIndex = await _gameManager.ApiClient.FetchFromCdnJsonAsync(
+                    _gameManager.ActiveCdnRoots,
+                    _gameManager.CachedIndex.Default.Resources,
+                    PgrJsonContext.Default.KuroResourceIndex,
+                    token).ConfigureAwait(false);
+
+                if (resourceIndex.Resource is not null)
+                {
+                    foreach (KuroResourceEntry? entry in resourceIndex.Resource)
+                    {
+                        if (entry is null || string.IsNullOrWhiteSpace(entry.Dest))
+                        {
+                            continue;
+                        }
+
+                        if (SafePathValidator.TryResolveSafePath(installDir, entry.Dest, out _))
+                        {
+                            relativeTargetsToDelete.Add(SafePathValidator.NormalizeRelativeKey(entry.Dest));
+                        }
+                    }
+                }
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                TryLogWarning(ex, "Best-effort manifest lookup during uninstall failed; proceeding with tracked and known layout cleanup.");
+            }
+        }
+
+        foreach (string fileName in KnownGameLayoutFiles)
+        {
+            relativeTargetsToDelete.Add(fileName);
+        }
+
+        foreach (string relativeTarget in relativeTargetsToDelete)
+        {
+            token.ThrowIfCancellationRequested();
+
+            if (!SafePathValidator.TryResolveSafePath(installDir, relativeTarget, out string fullPath))
+            {
+                continue;
+            }
+
+            DeleteFileIfExists(fullPath);
+            DeleteFileIfExists(fullPath + PartialDownloadExtension);
+            PruneEmptyParentDirectories(fullPath, installDir);
+        }
+
+        foreach (string dirName in KnownGameLayoutDirectories)
+        {
+            token.ThrowIfCancellationRequested();
+
+            if (!SafePathValidator.TryResolveSafePath(installDir, dirName, out string fullDirPath))
+            {
+                continue;
+            }
+
+            if (Directory.Exists(fullDirPath))
+            {
+                Directory.Delete(fullDirPath, recursive: true);
+            }
+        }
+
+        _hashCache.Clear();
+        DeleteFileIfExists(_hashCache.CacheFilePath);
+        _gameManager.LoadConfig();
+    }
+
+    public override void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
+        if (_ownsHttpClient)
+        {
+            _downloadHttpClient?.Dispose();
+        }
+
+        _downloadHttpClient = null;
+        GC.SuppressFinalize(this);
+    }
+
+    private HttpClient GetDownloadHttpClient()
+    {
+        HttpClient? client = _downloadHttpClient;
+        ObjectDisposedException.ThrowIf(_disposed != 0 || client is null, this);
+        return client;
+    }
+
+    private async Task<(IReadOnlyList<string> CdnRoots, string BasePath, List<ValidatedResourceItem> Items)>
+        LoadAndValidateChannelResourcesAsync(string? installDir, bool preload, CancellationToken token)
+    {
+        KuroIndexResponse? index = _gameManager.CachedIndex;
+        KuroChannelConfig? channel = preload ? index?.Predownload : index?.Default;
+        if (channel is null || string.IsNullOrWhiteSpace(channel.Resources))
+        {
+            throw new InvalidDataException("Kuro index response does not contain a valid resources manifest path.");
+        }
+
+        IReadOnlyList<string> cdnRoots = KuroApiClient.OrderCdnRoots(channel.CdnList);
+        if (cdnRoots.Count == 0)
+        {
+            cdnRoots = _gameManager.ActiveCdnRoots;
+        }
+
+        if (cdnRoots.Count == 0)
+        {
+            throw new InvalidDataException("Kuro index response does not contain any valid CDN roots.");
+        }
+
+        KuroResourceIndex resourceIndex = await _gameManager.ApiClient.FetchFromCdnJsonAsync(
+            cdnRoots,
+            channel.Resources,
+            PgrJsonContext.Default.KuroResourceIndex,
+            token).ConfigureAwait(false);
+
+        KuroResourceEntry[] rawEntries = resourceIndex.Resource ?? [];
+        var validated = new List<ValidatedResourceItem>(rawEntries.Length);
+        var seenKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (KuroResourceEntry? entry in rawEntries)
+        {
+            if (entry is null || string.IsNullOrWhiteSpace(entry.Dest))
+            {
+                throw new InvalidDataException("Manifest resource entry has an empty destination path.");
+            }
+
+            string normalizedKey = SafePathValidator.NormalizeRelativeKey(entry.Dest);
+            string fullPath = !string.IsNullOrWhiteSpace(installDir)
+                ? SafePathValidator.ResolveSafePath(installDir, entry.Dest)
+                : normalizedKey;
+
+            if (!seenKeys.Add(normalizedKey))
+            {
+                continue;
+            }
+
+            validated.Add(new ValidatedResourceItem(normalizedKey, fullPath, entry));
+        }
+
+        string basePath = !string.IsNullOrWhiteSpace(channel.ResourcesBasePath)
+            ? channel.ResourcesBasePath.Trim()
+            : (channel.Config?.BaseUrl?.Trim() ?? string.Empty);
+
+        return (cdnRoots, basePath, validated);
+    }
+
+    private void FinalizeInstalledVersionConfig(string installDir)
+    {
+        string? detected = UnityVersionReader.DetectInstalledVersion(installDir);
+        GameVersion targetVersion;
+        if (PgrVersionComparer.TryParseGameVersion(detected, out GameVersion parsedDetected))
+        {
+            targetVersion = parsedDetected;
+        }
+        else
+        {
+            _gameManager.GetApiGameVersion(out targetVersion);
+        }
+
+        if (targetVersion != GameVersion.Empty)
+        {
+            _gameManager.SetCurrentGameVersion(in targetVersion);
+            _gameManager.SaveConfig();
+        }
+    }
+
+    private static string ResolveEntryRelativeUrl(string resourcesBasePath, string normalizedDest, string? fromFolder)
+    {
+        string baseFolder = !string.IsNullOrWhiteSpace(fromFolder) ? fromFolder.Trim() : resourcesBasePath;
+        if (string.IsNullOrWhiteSpace(baseFolder))
+        {
+            return normalizedDest;
+        }
+
+        return baseFolder.TrimEnd('/', '\\').Replace('\\', '/') + "/" + normalizedDest;
+    }
+
+    private static long SumEntrySizes(IReadOnlyList<ValidatedResourceItem> items)
+    {
+        ulong sum = 0;
+        foreach (ValidatedResourceItem item in items)
+        {
+            sum += item.Entry.Size;
+        }
+
+        return (long)Math.Min(sum, (ulong)long.MaxValue);
+    }
+
+    private static void ReportProgress(
+        InstallProgressDelegate? progressDelegate,
+        long downloadedBytes,
+        long totalBytes,
+        int downloadedCount,
+        int totalCount,
+        int stateCount,
+        int totalStates)
+    {
+        if (progressDelegate is null)
+        {
+            return;
+        }
+
+        var progress = new InstallProgress
+        {
+            DownloadedBytes = downloadedBytes,
+            TotalBytesToDownload = totalBytes,
+            DownloadedCount = downloadedCount,
+            TotalCountToDownload = totalCount,
+            StateCount = stateCount,
+            TotalStateToComplete = totalStates
+        };
+        progressDelegate(in progress);
+    }
+
+    private static void DeleteFileIfExists(string path)
+    {
+        if (File.Exists(path))
+        {
+            File.Delete(path);
+        }
+    }
+
+    private static void PruneEmptyParentDirectories(string filePath, string rootDirectory)
+    {
+        string fullRoot = Path.GetFullPath(rootDirectory).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        string? current = Path.GetDirectoryName(filePath);
+
+        StringComparison comparison = OperatingSystem.IsWindows()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+
+        while (!string.IsNullOrEmpty(current))
+        {
+            string normalizedCurrent = Path.GetFullPath(current).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            if (string.Equals(normalizedCurrent, fullRoot, comparison))
+            {
+                break;
+            }
+
+            if (!Directory.Exists(normalizedCurrent))
+            {
+                current = Path.GetDirectoryName(normalizedCurrent);
+                continue;
+            }
+
+            using IEnumerator<string> entries = Directory.EnumerateFileSystemEntries(normalizedCurrent).GetEnumerator();
+            if (entries.MoveNext())
+            {
+                break;
+            }
+
+            Directory.Delete(normalizedCurrent, recursive: false);
+            current = Path.GetDirectoryName(normalizedCurrent);
+        }
+    }
+
+    private static void TryLogWarning(Exception exception, string message, params object?[] args)
+    {
+        try
+        {
+            SharedStatic.InstanceLogger?.LogWarning(exception, message, args);
+        }
+        catch
+        {
+        }
+    }
+
+    private readonly record struct ValidatedResourceItem(
+        string RelativeKey,
+        string FullPath,
+        KuroResourceEntry Entry);
+}

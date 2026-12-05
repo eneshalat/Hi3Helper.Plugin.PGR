@@ -1,0 +1,518 @@
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.IO;
+using System.Net;
+using System.Net.Http;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.Marshalling;
+using System.Security.Cryptography;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using Hi3Helper.Plugin.Core;
+using Hi3Helper.Plugin.Core.Management;
+using Hi3Helper.Plugin.Core.Management.PresetConfig;
+using Hi3Helper.Plugin.Core.Update;
+using Hi3Helper.Plugin.PGR.Management;
+using Hi3Helper.Plugin.PGR.Management.PresetConfig;
+using Hi3Helper.Plugin.PGR.Management.Settings;
+using Hi3Helper.Plugin.PGR.Tests.Infrastructure;
+using Xunit;
+
+namespace Hi3Helper.Plugin.PGR.Tests;
+
+[CollectionDefinition("PluginInstallerStaticCallbacks")]
+public sealed class PluginInstallerStaticCallbacksCollection;
+
+[Collection("PluginInstallerStaticCallbacks")]
+public sealed partial class InstallerDownloadAndThrottleTests : IDisposable
+{
+    private readonly string _tempDir;
+    private readonly string _settingsDir;
+    private readonly string _cacheDir;
+    private readonly string _gameDir;
+
+    public InstallerDownloadAndThrottleTests()
+    {
+        _tempDir = Path.Combine(Path.GetTempPath(), $"pgr-dl-tests-{Guid.NewGuid():N}");
+        _settingsDir = Path.Combine(_tempDir, "settings");
+        _cacheDir = Path.Combine(_tempDir, "cache");
+        _gameDir = Path.Combine(_tempDir, "game");
+        Directory.CreateDirectory(_settingsDir);
+        Directory.CreateDirectory(_cacheDir);
+        Directory.CreateDirectory(_gameDir);
+    }
+
+    public void Dispose()
+    {
+        try
+        {
+            if (Directory.Exists(_tempDir))
+            {
+                Directory.Delete(_tempDir, recursive: true);
+            }
+        }
+        catch
+        {
+        }
+    }
+
+    private static HttpClient CreateNoAutoDecompressHttpClient() =>
+        new(new SocketsHttpHandler
+        {
+            AutomaticDecompression = DecompressionMethods.None
+        });
+
+    private static PgrRegionDefinition CreateMockRegion(params string[] discoveryHosts) =>
+        new(
+            ProfileName: "PgrTest",
+            GameId: "G143",
+            DefaultAppId: "50015",
+            DefaultToken: "TestToken123",
+            DiscoveryHosts: discoveryHosts,
+            Language: "en",
+            ZoneName: "Test",
+            ZoneFullName: "Punishing: Gray Raven (Test)",
+            ZoneDescription: "Test zone",
+            ZoneHomePageUrl: "https://pgr.kurogame.net/",
+            LauncherGameDirectoryName: "Punishing Gray Raven",
+            SupportedLanguages: ["en"],
+            SocialLinks: [("Website", "https://pgr.kurogame.net/")]);
+
+    private static string Md5Hex(byte[] data) =>
+        Convert.ToHexStringLower(MD5.HashData(data));
+
+    private static byte[] CreateDeterministicBytes(int length, byte seed)
+    {
+        byte[] data = new byte[length];
+        for (int i = 0; i < data.Length; i++)
+        {
+            data[i] = (byte)((i * 31 + seed) & 0xFF);
+        }
+
+        return data;
+    }
+
+    [Fact]
+    public async Task StartInstall_FreshInstallWithZeroByteAndMultiKbFiles_SucceedsAndWritesConfig()
+    {
+        await using var server = new MockKuroServer();
+
+        byte[] exeBytes = CreateDeterministicBytes(48 * 1024, 1);
+        byte[] pakBytes = CreateDeterministicBytes(72 * 1024, 7);
+        byte[] emptyBytes = [];
+        byte[] versionBytes = Encoding.UTF8.GetBytes("{package_version:4.9.1}");
+
+        string exeMd5 = Md5Hex(exeBytes);
+        string pakMd5 = Md5Hex(pakBytes);
+        string emptyMd5 = Md5Hex(emptyBytes);
+        string versionMd5 = Md5Hex(versionBytes);
+        Assert.Equal("d41d8cd98f00b204e9800998ecf8427e", emptyMd5);
+
+        string indexJson = $$"""
+            {
+              "default": {
+                "cdnList": [
+                  { "url": "{{server.BaseUri}}", "P": 1000, "K1": 1, "K2": 1 }
+                ],
+                "version": "4.9.0",
+                "resources": "launcher/game/G143/4.9.1/resource.json",
+                "resourcesBasePath": "launcher/game/G143/4.9.1/resources/",
+                "config": {
+                  "version": "4.9.0"
+                }
+              }
+            }
+            """;
+
+        string resourceJson = $$"""
+            {
+              "resource": [
+                { "dest": "PGR.exe", "md5": "{{exeMd5.ToUpperInvariant()}}", "size": {{exeBytes.Length}} },
+                { "dest": "PGR_Data/data.unity3d", "md5": "{{pakMd5}}", "size": {{pakBytes.Length}} },
+                { "dest": "PGR_Data/empty.marker", "md5": "{{emptyMd5}}", "size": 0 },
+                { "dest": "version.json", "md5": "{{versionMd5}}", "size": {{versionBytes.Length}} }
+              ]
+            }
+            """;
+
+        server.MapJson("/launcher/game/G143/50015_TestToken123/index.json", indexJson);
+        server.MapJson("/launcher/game/G143/4.9.1/resource.json", resourceJson);
+        server.MapBytes("/launcher/game/G143/4.9.1/resources/PGR.exe", exeBytes);
+        server.MapBytes("/launcher/game/G143/4.9.1/resources/PGR_Data/data.unity3d", pakBytes);
+        server.MapBytes("/launcher/game/G143/4.9.1/resources/version.json", versionBytes);
+        // Intentionally return 416/404 if someone wrongly tries to GET the 0-byte file with Range
+        server.MapStatus("/launcher/game/G143/4.9.1/resources/PGR_Data/empty.marker", 416);
+
+        using HttpClient http = CreateNoAutoDecompressHttpClient();
+        var store = new PgrPluginSettingsStore(_settingsDir);
+        using var gm = new PgrGameManager(CreateMockRegion(server.BaseUri.ToString()), store, http);
+        gm.SetGamePath(_gameDir);
+
+        using var installer = new PgrGameInstaller(gm, http, _cacheDir);
+
+        var states = new List<InstallProgressState>();
+        var progressSnapshots = new List<InstallProgress>();
+
+        await installer.InitializeAsync(CancellationToken.None);
+        long totalSize = await installer.GetGameSizeInternalAsync(GameInstallerKind.Install, CancellationToken.None);
+        Assert.Equal(exeBytes.Length + pakBytes.Length + versionBytes.Length, totalSize);
+
+        await installer.StartInstallInternalAsync(
+            (in InstallProgress p) => progressSnapshots.Add(p),
+            state => states.Add(state),
+            CancellationToken.None);
+
+        Assert.Equal(exeBytes, File.ReadAllBytes(Path.Combine(_gameDir, "PGR.exe")));
+        Assert.Equal(pakBytes, File.ReadAllBytes(Path.Combine(_gameDir, "PGR_Data", "data.unity3d")));
+        Assert.Empty(File.ReadAllBytes(Path.Combine(_gameDir, "PGR_Data", "empty.marker")));
+        Assert.Equal(versionBytes, File.ReadAllBytes(Path.Combine(_gameDir, "version.json")));
+        Assert.Equal(0, server.GetRequestCount("/launcher/game/G143/4.9.1/resources/PGR_Data/empty.marker"));
+
+        Assert.Contains(InstallProgressState.Completed, states);
+        Assert.NotEmpty(progressSnapshots);
+        InstallProgress final = progressSnapshots[^1];
+        Assert.Equal(totalSize, final.DownloadedBytes);
+        Assert.Equal(totalSize, final.TotalBytesToDownload);
+        Assert.Equal(4, final.DownloadedCount);
+        Assert.Equal(4, final.TotalCountToDownload);
+
+        gm.IsGameInstalled(out bool installed);
+        gm.GetCurrentGameVersion(out GameVersion installedVersion);
+        Assert.True(installed);
+        Assert.Equal(new GameVersion("4.9.1"), installedVersion);
+        Assert.True(File.Exists(Path.Combine(_gameDir, "launcherDownloadConfig.json")));
+        Assert.Empty(Directory.GetFiles(_gameDir, "*.pgrdl", SearchOption.AllDirectories));
+    }
+
+    [Fact]
+    public async Task DownloadFileWithResume_206PartialContent_OnlyFetchesRemainingBytes()
+    {
+        await using var server = new MockKuroServer();
+        byte[] payload = CreateDeterministicBytes(64 * 1024, 13);
+        string expectedMd5 = Md5Hex(payload);
+
+        string? capturedRangeHeader = null;
+        server.MapHandler("/files/bundle.bin", async ctx =>
+        {
+            capturedRangeHeader = ctx.Request.Headers["Range"];
+            Assert.Equal("bytes=24576-", capturedRangeHeader);
+
+            int start = 24576;
+            int len = payload.Length - start;
+            ctx.Response.StatusCode = (int)HttpStatusCode.PartialContent;
+            ctx.Response.Headers["Accept-Ranges"] = "bytes";
+            ctx.Response.Headers["Content-Range"] = $"bytes {start}-{payload.Length - 1}/{payload.Length}";
+            ctx.Response.ContentLength64 = len;
+            await ctx.Response.OutputStream.WriteAsync(payload.AsMemory(start, len)).ConfigureAwait(false);
+        });
+
+        string destPath = Path.Combine(_gameDir, "bundle.bin");
+        File.WriteAllBytes(destPath + ".pgrdl", payload[..24576]);
+
+        using HttpClient http = CreateNoAutoDecompressHttpClient();
+        var store = new PgrPluginSettingsStore(_settingsDir);
+        using var gm = new PgrGameManager(CreateMockRegion(server.BaseUri.ToString()), store, http);
+        using var installer = new PgrGameInstaller(gm, http, _cacheDir);
+
+        long deltaSum = 0;
+        await installer.DownloadFileWithResumeAsync(
+            [server.BaseUri.ToString()],
+            "files/bundle.bin",
+            destPath,
+            payload.Length,
+            expectedMd5,
+            null,
+            nint.Zero,
+            delta => deltaSum += delta,
+            CancellationToken.None);
+
+        Assert.Equal("bytes=24576-", capturedRangeHeader);
+        Assert.Equal(payload.Length - 24576, deltaSum);
+        Assert.Equal(payload, File.ReadAllBytes(destPath));
+        Assert.False(File.Exists(destPath + ".pgrdl"));
+    }
+
+    [Fact]
+    public async Task DownloadFileWithResume_ServerIgnoresRangeAndReturns200Ok_TruncatesCleanly()
+    {
+        await using var server = new MockKuroServer();
+        byte[] payload = CreateDeterministicBytes(40 * 1024, 29);
+        string expectedMd5 = Md5Hex(payload);
+
+        server.MapBytes("/files/fullonly.bin", payload, supportsRange: false);
+
+        string destPath = Path.Combine(_gameDir, "fullonly.bin");
+        // Seed .pgrdl with stale/partial bytes to ensure 200 OK truncates back to 0 instead of appending!
+        byte[] stalePrefix = CreateDeterministicBytes(12 * 1024, 99);
+        File.WriteAllBytes(destPath + ".pgrdl", stalePrefix);
+
+        using HttpClient http = CreateNoAutoDecompressHttpClient();
+        var store = new PgrPluginSettingsStore(_settingsDir);
+        using var gm = new PgrGameManager(CreateMockRegion(server.BaseUri.ToString()), store, http);
+        using var installer = new PgrGameInstaller(gm, http, _cacheDir);
+
+        long netDelta = stalePrefix.Length;
+        await installer.DownloadFileWithResumeAsync(
+            [server.BaseUri.ToString()],
+            "files/fullonly.bin",
+            destPath,
+            payload.Length,
+            expectedMd5,
+            null,
+            nint.Zero,
+            delta => netDelta += delta,
+            CancellationToken.None);
+
+        byte[] actual = File.ReadAllBytes(destPath);
+        Assert.Equal(payload.Length, actual.Length);
+        Assert.Equal(expectedMd5, Md5Hex(actual));
+        Assert.Equal(payload.Length, netDelta);
+    }
+
+    [Fact]
+    public async Task DownloadFileWithResume_416AndCdnFailover_RecoverCleanly()
+    {
+        await using var serverBadCdn = new MockKuroServer();
+        await using var serverGoodCdn = new MockKuroServer();
+
+        byte[] payload = CreateDeterministicBytes(32 * 1024, 41);
+        string expectedMd5 = Md5Hex(payload);
+
+        serverBadCdn.MapStatus("/files/asset.bin", 503);
+        int goodCalls = 0;
+        serverGoodCdn.MapHandler("/files/asset.bin", async ctx =>
+        {
+            int call = Interlocked.Increment(ref goodCalls);
+            if (call == 1 && !string.IsNullOrEmpty(ctx.Request.Headers["Range"]))
+            {
+                ctx.Response.StatusCode = (int)HttpStatusCode.RequestedRangeNotSatisfiable;
+                ctx.Response.Headers["Content-Range"] = $"bytes */{payload.Length}";
+                ctx.Response.ContentLength64 = 0;
+                return;
+            }
+
+            ctx.Response.StatusCode = (int)HttpStatusCode.OK;
+            ctx.Response.ContentLength64 = payload.Length;
+            await ctx.Response.OutputStream.WriteAsync(payload).ConfigureAwait(false);
+        });
+
+        string destPath = Path.Combine(_gameDir, "asset.bin");
+        File.WriteAllBytes(destPath + ".pgrdl", CreateDeterministicBytes(8192, 3));
+
+        using HttpClient http = CreateNoAutoDecompressHttpClient();
+        var store = new PgrPluginSettingsStore(_settingsDir);
+        using var gm = new PgrGameManager(CreateMockRegion(serverGoodCdn.BaseUri.ToString()), store, http);
+        using var installer = new PgrGameInstaller(gm, http, _cacheDir);
+
+        await installer.DownloadFileWithResumeAsync(
+            [serverBadCdn.BaseUri.ToString(), serverGoodCdn.BaseUri.ToString()],
+            "files/asset.bin",
+            destPath,
+            payload.Length,
+            expectedMd5,
+            null,
+            nint.Zero,
+            null,
+            CancellationToken.None);
+
+        Assert.Equal(1, serverBadCdn.GetRequestCount("/files/asset.bin"));
+        Assert.Equal(2, goodCalls);
+        Assert.Equal(payload, File.ReadAllBytes(destPath));
+    }
+
+    [Fact]
+    public async Task SpeedLimiterAndPerFileProgress_UnmanagedCallbacksInvokedEndToEnd()
+    {
+        TestExports.EnsureInitialized();
+
+        await using var server = new MockKuroServer();
+        byte[] payload = CreateDeterministicBytes(96 * 1024, 55);
+        string expectedMd5 = Md5Hex(payload);
+        server.MapBytes("/files/throttled.bin", payload);
+
+        ResetCallbackCounters();
+        RegisterTestCallbacks();
+
+        nint throttleCtx = nint.Zero;
+        try
+        {
+            throttleCtx = Hi3Helper.Plugin.Core.Utility.SpeedLimiterService.CreateServiceContext();
+            Assert.NotEqual(nint.Zero, throttleCtx);
+            Volatile.Write(ref _activeThrottleContext, throttleCtx);
+
+            using HttpClient http = CreateNoAutoDecompressHttpClient();
+            var store = new PgrPluginSettingsStore(_settingsDir);
+            using var gm = new PgrGameManager(CreateMockRegion(server.BaseUri.ToString()), store, http);
+            using var installer = new PgrGameInstaller(gm, http, _cacheDir);
+
+            string destPath = Path.Combine(_gameDir, "throttled.bin");
+            await installer.DownloadFileWithResumeAsync(
+                [server.BaseUri.ToString()],
+                "files/throttled.bin",
+                destPath,
+                payload.Length,
+                expectedMd5,
+                null,
+                throttleCtx,
+                null,
+                CancellationToken.None);
+
+            Assert.Equal(payload, File.ReadAllBytes(destPath));
+            Assert.True(_throttleCallCount > 0, "Expected SpeedLimiterService callback to be invoked.");
+            Assert.Equal(payload.Length, _throttledBytesTotal);
+
+            List<(long Downloaded, long Total)> recorded = [.. _perFileEvents];
+            Assert.NotEmpty(recorded);
+
+            long prev = -1;
+            foreach ((long downloaded, long total) in recorded)
+            {
+                Assert.Equal(payload.Length, total);
+                Assert.True(downloaded >= prev, $"Per-file progress went backwards: {downloaded} < {prev}");
+                prev = downloaded;
+            }
+
+            Assert.Equal(payload.Length, recorded[^1].Downloaded);
+            Assert.Equal(payload.Length, recorded[^1].Total);
+        }
+        finally
+        {
+            Volatile.Write(ref _activeThrottleContext, nint.Zero);
+            if (throttleCtx != nint.Zero)
+            {
+                Hi3Helper.Plugin.Core.Utility.SpeedLimiterService.FreeServiceContext(throttleCtx);
+            }
+
+            UnregisterTestCallbacks();
+        }
+    }
+
+    private static unsafe void RegisterTestCallbacks()
+    {
+        nint regThrottlePtr = GetRequiredExportPointer("RegisterSpeedThrottlerService");
+        nint setPerFilePtr = GetRequiredExportPointer("SetPerFileProgressCallback");
+
+        var registerThrottle = (delegate* unmanaged[Cdecl]<nint, nint, int>)regThrottlePtr;
+        var setPerFileProgress = (delegate* unmanaged[Cdecl]<nint, int>)setPerFilePtr;
+
+        nint addBytesFn = (nint)(delegate* unmanaged[Cdecl]<nint, long, nint, nint*, int>)&OnAddBytesOrWait;
+        nint getSharedFn = (nint)(delegate* unmanaged[Cdecl]<long*, long*, void>)&OnGetSharedThrottleBytes;
+        nint perFileFn = (nint)(delegate* unmanaged[Cdecl]<InstallPerFileProgress*, void>)&OnPerFileProgress;
+
+        Assert.Equal(0, registerThrottle(addBytesFn, getSharedFn));
+        Assert.Equal(0, setPerFileProgress(perFileFn));
+    }
+
+    private static unsafe void UnregisterTestCallbacks()
+    {
+        nint regThrottlePtr = GetRequiredExportPointer("RegisterSpeedThrottlerService");
+        nint setPerFilePtr = GetRequiredExportPointer("SetPerFileProgressCallback");
+
+        var registerThrottle = (delegate* unmanaged[Cdecl]<nint, nint, int>)regThrottlePtr;
+        var setPerFileProgress = (delegate* unmanaged[Cdecl]<nint, int>)setPerFilePtr;
+
+        registerThrottle(nint.Zero, nint.Zero);
+        setPerFileProgress(nint.Zero);
+    }
+
+    private static unsafe nint GetRequiredExportPointer(string name)
+    {
+        fixed (char* pName = name)
+        {
+            void* fnPtr = null;
+            int hr = SharedStatic.TryGetApiExportPointer(pName, &fnPtr);
+            Assert.Equal(0, hr);
+            Assert.True(fnPtr != null, $"Export '{name}' returned null pointer.");
+            return (nint)fnPtr;
+        }
+    }
+
+    private static long _throttledBytesTotal;
+    private static int _throttleCallCount;
+    private static nint _activeThrottleContext;
+    private static readonly ConcurrentQueue<(long Downloaded, long Total)> _perFileEvents = new();
+
+    private static void ResetCallbackCounters()
+    {
+        Volatile.Write(ref _activeThrottleContext, nint.Zero);
+        Interlocked.Exchange(ref _throttledBytesTotal, 0);
+        Interlocked.Exchange(ref _throttleCallCount, 0);
+        while (_perFileEvents.TryDequeue(out _))
+        {
+        }
+    }
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    private static partial nint CreateEventW(
+        nint lpEventAttributes,
+        [MarshalAs(UnmanagedType.Bool)] bool bManualReset,
+        [MarshalAs(UnmanagedType.Bool)] bool bInitialState,
+        nint lpName);
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static unsafe int OnAddBytesOrWait(nint context, long readBytes, nint zero, nint* completionHandle)
+    {
+        if (context == Volatile.Read(ref _activeThrottleContext))
+        {
+            Interlocked.Add(ref _throttledBytesTotal, readBytes);
+            Interlocked.Increment(ref _throttleCallCount);
+        }
+
+        *completionHandle = CreateEventW(nint.Zero, true, true, nint.Zero);
+        return *completionHandle == nint.Zero ? Marshal.GetHRForLastWin32Error() : 0;
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static unsafe void OnGetSharedThrottleBytes(long* bytesPerSecond, long* burstBytes)
+    {
+        *bytesPerSecond = 0;
+        *burstBytes = 0;
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static unsafe void OnPerFileProgress(InstallPerFileProgress* progress)
+    {
+        if (progress != null)
+        {
+            _perFileEvents.Enqueue((progress->PerFileDownloadedBytes, progress->PerFileTotalBytes));
+        }
+    }
+
+    private sealed class TestExports : SharedStaticV1Ext<TestExports>
+    {
+        static TestExports()
+        {
+            Load<TestPlugin>(new GameVersion(0, 1, 0, 0));
+        }
+
+        public static void EnsureInitialized()
+        {
+        }
+    }
+
+    [GeneratedComClass]
+    private sealed partial class TestPlugin : PluginBase
+    {
+        private static readonly DateTime CreationDate = new(2026, 12, 6, 0, 0, 0, DateTimeKind.Utc);
+
+        public override void GetPluginName(out string result) => result = "TestPlugin";
+        public override void GetPluginDescription(out string result) => result = "Test";
+        public override void GetPluginAuthor(out string result) => result = "Test";
+
+        public override unsafe void GetPluginCreationDate(out DateTime* result)
+        {
+            fixed (DateTime* p = &CreationDate)
+            {
+                result = p;
+            }
+        }
+
+        public override void GetPresetConfigCount(out int count) => count = 0;
+
+        public override void GetPresetConfig(int index, out IPluginPresetConfig result) =>
+            throw new ArgumentOutOfRangeException(nameof(index));
+    }
+}

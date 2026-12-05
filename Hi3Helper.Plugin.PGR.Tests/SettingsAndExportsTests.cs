@@ -415,6 +415,19 @@ public sealed class SettingsAndExportsTests : IDisposable
     }
 
     [Fact]
+    public void Exports_GetLaunchState_NormalizesTrailingDirectorySeparators()
+    {
+        Exports.LaunchTrackerState withoutSlash = Exports.GetLaunchState(@"C:\Games\PGR");
+        Exports.LaunchTrackerState withBackslash = Exports.GetLaunchState(@"C:\Games\PGR\");
+        Exports.LaunchTrackerState withForwardSlash = Exports.GetLaunchState(@"C:\Games\PGR/");
+        Exports.LaunchTrackerState withWhitespace = Exports.GetLaunchState(@"  C:\Games\PGR\  ");
+
+        Assert.Same(withoutSlash, withBackslash);
+        Assert.Same(withoutSlash, withForwardSlash);
+        Assert.Same(withoutSlash, withWhitespace);
+    }
+
+    [Fact]
     public unsafe void Exports_TryGetApiExport_ResolvesCoreV1AndExtensionExports()
     {
         // Trigger static constructor of Exports which registers TryGetApiExport callbacks via SharedStaticV1Ext.Load<PgrPlugin>.

@@ -17,7 +17,7 @@ namespace Hi3Helper.Plugin.PGR;
 
 public partial class Exports
 {
-    private sealed class LaunchTrackerState
+    internal sealed class LaunchTrackerState
     {
         private readonly Lock _lock = new();
         private bool _isGameLaunching;
@@ -333,9 +333,9 @@ public partial class Exports
         return false;
     }
 
-    private static LaunchTrackerState GetLaunchState(string installDir)
+    internal static LaunchTrackerState GetLaunchState(string installDir)
     {
-        string key = Path.GetFullPath(installDir);
+        string key = Path.TrimEndingDirectorySeparator(Path.GetFullPath(installDir.Trim()));
         return LaunchStates.GetOrAdd(key, static _ => new LaunchTrackerState());
     }
 
@@ -381,22 +381,34 @@ public partial class Exports
 
     private static void LogLaunchWarning(string message, params object?[] args)
     {
+        ILogger? logger = SharedStatic.InstanceLogger;
+        if (logger is null)
+        {
+            return;
+        }
+
         try
         {
-            SharedStatic.InstanceLogger?.LogWarning(message, args);
+            logger.LogWarning(message, args);
         }
-        catch
+        catch (Exception ex) when (ex is ObjectDisposedException or InvalidOperationException or NullReferenceException)
         {
         }
     }
 
     private static void LogLaunchWarning(Exception exception, string message, params object?[] args)
     {
+        ILogger? logger = SharedStatic.InstanceLogger;
+        if (logger is null)
+        {
+            return;
+        }
+
         try
         {
-            SharedStatic.InstanceLogger?.LogWarning(exception, message, args);
+            logger.LogWarning(exception, message, args);
         }
-        catch
+        catch (Exception ex) when (ex is ObjectDisposedException or InvalidOperationException or NullReferenceException)
         {
         }
     }

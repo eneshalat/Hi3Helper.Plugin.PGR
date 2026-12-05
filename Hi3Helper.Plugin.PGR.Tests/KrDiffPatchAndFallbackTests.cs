@@ -1,0 +1,1053 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.IO.Compression;
+using System.Net;
+using System.Net.Http;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
+using Hi3Helper.Plugin.Core.Management;
+using Hi3Helper.Plugin.PGR.Management;
+using Hi3Helper.Plugin.PGR.Management.Api;
+using Hi3Helper.Plugin.PGR.Management.PresetConfig;
+using Hi3Helper.Plugin.PGR.Management.Settings;
+using Hi3Helper.Plugin.PGR.Tests.Infrastructure;
+using Hi3Helper.Plugin.PGR.Utils;
+using SharpHPatchZ;
+using SharpHPatchZ.Header;
+using Xunit;
+
+namespace Hi3Helper.Plugin.PGR.Tests;
+
+[Collection("PluginInstallerStaticCallbacks")]
+public sealed class KrDiffPatchAndFallbackTests : IDisposable
+{
+    private readonly string _tempDir;
+    private readonly string _settingsDir;
+    private readonly string _cacheDir;
+    private readonly string _gameDir;
+
+    public KrDiffPatchAndFallbackTests()
+    {
+        _tempDir = Path.Combine(Path.GetTempPath(), $"pgr-patch-tests-{Guid.NewGuid():N}");
+        _settingsDir = Path.Combine(_tempDir, "settings");
+        _cacheDir = Path.Combine(_tempDir, "cache");
+        _gameDir = Path.Combine(_tempDir, "game");
+        Directory.CreateDirectory(_settingsDir);
+        Directory.CreateDirectory(_cacheDir);
+        Directory.CreateDirectory(_gameDir);
+    }
+
+    public void Dispose()
+    {
+        try
+        {
+            if (Directory.Exists(_tempDir))
+            {
+                Directory.Delete(_tempDir, recursive: true);
+            }
+        }
+        catch
+        {
+        }
+    }
+
+    private static HttpClient CreateNoAutoDecompressHttpClient() =>
+        new(new SocketsHttpHandler
+        {
+            AutomaticDecompression = DecompressionMethods.None
+        });
+
+    private static PgrRegionDefinition CreateMockRegion(params string[] discoveryHosts) =>
+        new(
+            ProfileName: "PgrPatchTest",
+            GameId: "G143",
+            DefaultAppId: "50015",
+            DefaultToken: "TestToken123",
+            DiscoveryHosts: discoveryHosts,
+            Language: "en",
+            ZoneName: "Test",
+            ZoneFullName: "Punishing: Gray Raven (Test)",
+            ZoneDescription: "Test zone",
+            ZoneHomePageUrl: "https://pgr.kurogame.net/",
+            LauncherGameDirectoryName: "Punishing Gray Raven",
+            SupportedLanguages: ["en"],
+            SocialLinks: [("Website", "https://pgr.kurogame.net/")]);
+
+    private static string Md5Hex(byte[] data) =>
+        Convert.ToHexStringLower(MD5.HashData(data));
+
+    private static byte[] CreateDeterministicBytes(int length, byte seed)
+    {
+        byte[] data = new byte[length];
+        for (int i = 0; i < data.Length; i++)
+        {
+            data[i] = (byte)((i * 29 + seed) & 0xFF);
+        }
+
+        return data;
+    }
+
+    private static byte[] CreateZipArchiveBytes(params (string EntryName, byte[] Content)[] entries)
+    {
+        using var ms = new MemoryStream();
+        using (var zip = new ZipArchive(ms, ZipArchiveMode.Create, leaveOpen: true))
+        {
+            foreach ((string entryName, byte[] content) in entries)
+            {
+                ZipArchiveEntry entry = zip.CreateEntry(entryName);
+                using Stream entryStream = entry.Open();
+                entryStream.Write(content, 0, content.Length);
+            }
+        }
+
+        return ms.ToArray();
+    }
+
+    private void SeedInstalledGame(string version, Dictionary<string, byte[]> files)
+    {
+        foreach ((string relPath, byte[] bytes) in files)
+        {
+            string fullPath = Path.Combine(_gameDir, relPath.Replace('/', Path.DirectorySeparatorChar));
+            Directory.CreateDirectory(Path.GetDirectoryName(fullPath)!);
+            File.WriteAllBytes(fullPath, bytes);
+        }
+
+        Directory.CreateDirectory(Path.Combine(_gameDir, "PGR_Data"));
+        File.WriteAllText(
+            Path.Combine(_gameDir, "launcherDownloadConfig.json"),
+            $$"""{"version":"{{version}}","reUseVersion":"{{version}}","state":"finish","isPreDownload":false,"appId":"50015"}""");
+        File.WriteAllText(Path.Combine(_gameDir, "version.json"), $$"""{package_version:{{version}}}""");
+    }
+
+    [Fact]
+    public void HPatchZNative_SingleFileAndKuroDirZstdPatches_ApplyCleanlyWithBoundedStreams()
+    {
+        string workDir = Path.Combine(_tempDir, "hpatch-unit");
+        Directory.CreateDirectory(workDir);
+
+        byte[] oldSingle = CreateDeterministicBytes(8192, 3);
+        byte[] newSingle = new byte[12288];
+        Array.Copy(oldSingle, 0, newSingle, 0, 2048);
+        CreateDeterministicBytes(10240, 9).CopyTo(newSingle.AsSpan(2048));
+
+        string oldSinglePath = Path.Combine(workDir, "old.bin");
+        string diffSinglePath = Path.Combine(workDir, "single.krdiff");
+        string outSinglePath = Path.Combine(workDir, "out.bin");
+        File.WriteAllBytes(oldSinglePath, oldSingle);
+        File.WriteAllBytes(diffSinglePath, SyntheticHdiffBuilder.BuildHdiff13Zstd(oldSingle, newSingle, copyLength: 2048));
+
+        Assert.Equal(oldSingle.Length, HPatchZNative.GetExpectedOldSize(diffSinglePath));
+        using (HDiffInfo info = HPatch.CreateInstance(diffSinglePath, new InitializeOptions()))
+        {
+            IReadOnlyList<HPatchZNative.PatchSectionStream> sections = HPatchZNative.CreateSectionStreams(info, diffSinglePath);
+            Assert.Equal(4, sections.Count);
+            foreach (HPatchZNative.PatchSectionStream section in sections)
+            {
+                section.Dispose();
+            }
+        }
+
+        HPatchZNative.ApplyPatch(oldSinglePath, diffSinglePath, outSinglePath, CancellationToken.None);
+        Assert.Equal(newSingle, File.ReadAllBytes(outSinglePath));
+
+        // Kuro HDIFF19 directory patch with zstd
+        string srcDir = Path.Combine(workDir, "src_dir");
+        string dstDir = Path.Combine(workDir, "dst_dir");
+        Directory.CreateDirectory(Path.Combine(srcDir, "PGR_Data"));
+        byte[] oldDirFile = CreateDeterministicBytes(4096, 11);
+        byte[] newDirFile = new byte[6144];
+        Array.Copy(oldDirFile, 0, newDirFile, 0, 1024);
+        CreateDeterministicBytes(5120, 44).CopyTo(newDirFile.AsSpan(1024));
+        File.WriteAllBytes(Path.Combine(srcDir, "PGR_Data", "bundle.ab"), oldDirFile);
+
+        string dirDiffPath = Path.Combine(workDir, "dir.krpdiff");
+        File.WriteAllBytes(dirDiffPath, SyntheticHdiffBuilder.BuildKuroHdiff19DirZstd("PGR_Data/bundle.ab", oldDirFile, newDirFile, copyLength: 1024));
+
+        Assert.Equal(oldDirFile.Length, HPatchZNative.GetExpectedOldSize(dirDiffPath));
+        long reportedDeltaSum = 0;
+        HPatchZNative.ApplyDirPatch(srcDir, dirDiffPath, dstDir, delta => Interlocked.Add(ref reportedDeltaSum, delta), CancellationToken.None);
+        Assert.Equal(newDirFile, File.ReadAllBytes(Path.Combine(dstDir, "PGR_Data", "bundle.ab")));
+        Assert.True(reportedDeltaSum >= newDirFile.Length);
+    }
+
+    [Fact]
+    public async Task StartUpdate_ValidKrDiffKrzipAndDeleteFiles_TransformsFilesVerifiesMd5LeavesNoTempOrBackupAndUpdatesConfig()
+    {
+        await using var server = new MockKuroServer();
+
+        byte[] oldExe = CreateDeterministicBytes(16 * 1024, 1);
+        byte[] newExe = new byte[20 * 1024];
+        Array.Copy(oldExe, 0, newExe, 0, 4096);
+        CreateDeterministicBytes(16 * 1024, 2).CopyTo(newExe.AsSpan(4096));
+
+        byte[] oldBundle = CreateDeterministicBytes(12 * 1024, 5);
+        byte[] newBundle = new byte[14 * 1024];
+        Array.Copy(oldBundle, 0, newBundle, 0, 2048);
+        CreateDeterministicBytes(12 * 1024, 6).CopyTo(newBundle.AsSpan(2048));
+
+        byte[] zipPluginBytes = Encoding.UTF8.GetBytes("krzip-extracted-dll-v2");
+        byte[] directVersionBytes = Encoding.UTF8.GetBytes("{package_version:4.10.0}");
+        byte[] obsoleteBytes = Encoding.UTF8.GetBytes("obsolete-from-4.9.0");
+
+        byte[] singleDiffBytes = SyntheticHdiffBuilder.BuildHdiff13Zstd(oldExe, newExe, copyLength: 4096);
+        byte[] dirDiffBytes = SyntheticHdiffBuilder.BuildKuroHdiff19DirZstd("PGR_Data/bundle.ab", oldBundle, newBundle, copyLength: 2048);
+        byte[] krzipBytes = CreateZipArchiveBytes(("PGR_Data/Plugins/helper.dll", zipPluginBytes));
+
+        SeedInstalledGame("4.9.0", new Dictionary<string, byte[]>
+        {
+            ["PGR.exe"] = oldExe,
+            ["PGR_Data/bundle.ab"] = oldBundle,
+            ["PGR_Data/obsolete.dat"] = obsoleteBytes
+        });
+
+        string indexJson = $$"""
+            {
+              "default": {
+                "cdnList": [{ "url": "{{server.BaseUri}}", "P": 1000 }],
+                "version": "4.10.0",
+                "resources": "launcher/game/G143/4.10.0/resource.json",
+                "resourcesBasePath": "launcher/game/G143/4.10.0/resources/",
+                "config": {
+                  "version": "4.10.0",
+                  "patchConfig": [
+                    {
+                      "version": "4.9.0",
+                      "indexFile": "launcher/game/G143/patch_4.9_4.10/patchIndex.json",
+                      "baseUrl": "launcher/game/G143/patch_4.9_4.10/files/",
+                      "size": {{singleDiffBytes.Length + dirDiffBytes.Length + krzipBytes.Length + directVersionBytes.Length}}
+                    }
+                  ]
+                }
+              }
+            }
+            """;
+
+        string patchIndexJson = $$"""
+            {
+              "resource": [
+                { "dest": "exe.krdiff", "md5": "{{Md5Hex(singleDiffBytes).ToUpperInvariant()}}", "size": {{singleDiffBytes.Length}} },
+                { "dest": "bundle.krpdiff", "md5": "{{Md5Hex(dirDiffBytes)}}", "size": {{dirDiffBytes.Length}} },
+                { "dest": "plugins.krzip", "md5": "{{Md5Hex(krzipBytes).ToUpperInvariant()}}", "size": {{krzipBytes.Length}} },
+                { "dest": "version.json", "md5": "{{Md5Hex(directVersionBytes).ToUpperInvariant()}}", "size": {{directVersionBytes.Length}}, "fromFolder": "launcher/game/G143/4.10.0/override/" }
+              ],
+              "deleteFiles": [
+                { "dest": "PGR_Data/obsolete.dat" }
+              ],
+              "groupInfos": [
+                {
+                  "dest": "exe.krdiff",
+                  "srcFiles": [ { "dest": "PGR.exe", "md5": "{{Md5Hex(oldExe)}}", "size": {{oldExe.Length}} } ],
+                  "dstFiles": [ { "dest": "PGR.exe", "md5": "{{Md5Hex(newExe).ToUpperInvariant()}}", "size": {{newExe.Length}} } ]
+                },
+                {
+                  "dest": "bundle.krpdiff",
+                  "srcFiles": [ { "dest": "PGR_Data/bundle.ab", "md5": "{{Md5Hex(oldBundle).ToUpperInvariant()}}", "size": {{oldBundle.Length}} } ],
+                  "dstFiles": [ { "dest": "PGR_Data/bundle.ab", "md5": "{{Md5Hex(newBundle).ToUpperInvariant()}}", "size": {{newBundle.Length}} } ]
+                }
+              ]
+            }
+            """;
+
+        server.MapJson("/launcher/game/G143/50015_TestToken123/index.json", indexJson);
+        server.MapJson("/launcher/game/G143/patch_4.9_4.10/patchIndex.json", patchIndexJson);
+        server.MapBytes("/launcher/game/G143/patch_4.9_4.10/files/exe.krdiff", singleDiffBytes);
+        server.MapBytes("/launcher/game/G143/patch_4.9_4.10/files/bundle.krpdiff", dirDiffBytes);
+        server.MapBytes("/launcher/game/G143/patch_4.9_4.10/files/plugins.krzip", krzipBytes);
+        server.MapBytes("/launcher/game/G143/4.10.0/override/version.json", directVersionBytes);
+
+        using HttpClient http = CreateNoAutoDecompressHttpClient();
+        var store = new PgrPluginSettingsStore(_settingsDir);
+        using var gm = new PgrGameManager(CreateMockRegion(server.BaseUri.ToString()), store, http);
+        gm.SetGamePath(_gameDir);
+
+        using var installer = new PgrGameInstaller(gm, http, _cacheDir);
+        var states = new List<InstallProgressState>();
+        await installer.StartUpdateInternalAsync(null, s => states.Add(s), CancellationToken.None);
+
+        Assert.Equal(newExe, File.ReadAllBytes(Path.Combine(_gameDir, "PGR.exe")));
+        Assert.Equal(newBundle, File.ReadAllBytes(Path.Combine(_gameDir, "PGR_Data", "bundle.ab")));
+        Assert.Equal(zipPluginBytes, File.ReadAllBytes(Path.Combine(_gameDir, "PGR_Data", "Plugins", "helper.dll")));
+        Assert.Equal(directVersionBytes, File.ReadAllBytes(Path.Combine(_gameDir, "version.json")));
+        Assert.False(File.Exists(Path.Combine(_gameDir, "PGR_Data", "obsolete.dat")));
+
+        // Zero leftover temp/backup files
+        Assert.False(Directory.Exists(Path.Combine(_gameDir, ".pgr_patch_tmp")));
+        Assert.Empty(Directory.GetFiles(_gameDir, "*.pgrbak", SearchOption.AllDirectories));
+        Assert.Empty(Directory.GetFiles(_gameDir, "*.pgrpatch.tmp", SearchOption.AllDirectories));
+
+        // launcherDownloadConfig.json updated to 4.10.0
+        KuroLauncherDownloadConfig? cfg = JsonSerializer.Deserialize(
+            File.ReadAllBytes(Path.Combine(_gameDir, "launcherDownloadConfig.json")),
+            PgrJsonContext.Default.KuroLauncherDownloadConfig);
+        Assert.NotNull(cfg);
+        Assert.Equal("4.10.0", cfg!.Version);
+        Assert.Equal(InstallProgressState.Completed, states[^1]);
+    }
+
+    [Fact]
+    public async Task StartUpdate_CorruptPatchPayload_LeavesOriginalUntouchedAndFallsBackToResourceJsonDownload()
+    {
+        await using var server = new MockKuroServer();
+
+        byte[] oldExe = CreateDeterministicBytes(8192, 4);
+        byte[] newExe = CreateDeterministicBytes(10240, 8);
+        byte[] corruptDiff = Encoding.UTF8.GetBytes("NOT_A_VALID_HDIFF_PAYLOAD_CORRUPTED");
+        byte[] versionBytes = Encoding.UTF8.GetBytes("{package_version:4.10.0}");
+
+        SeedInstalledGame("4.9.0", new Dictionary<string, byte[]>
+        {
+            ["PGR.exe"] = oldExe
+        });
+
+        string indexJson = $$"""
+            {
+              "default": {
+                "cdnList": [{ "url": "{{server.BaseUri}}", "P": 1000 }],
+                "version": "4.10.0",
+                "resources": "launcher/game/G143/4.10.0/resource.json",
+                "resourcesBasePath": "launcher/game/G143/4.10.0/resources/",
+                "config": {
+                  "version": "4.10.0",
+                  "patchConfig": [
+                    {
+                      "version": "4.9.0",
+                      "indexFile": "launcher/game/G143/patch_4.9_4.10/patchIndex.json",
+                      "baseUrl": "launcher/game/G143/patch_4.9_4.10/files/",
+                      "size": {{corruptDiff.Length}}
+                    }
+                  ]
+                }
+              }
+            }
+            """;
+
+        string patchIndexJson = $$"""
+            {
+              "resource": [
+                { "dest": "exe.krdiff", "md5": "{{Md5Hex(corruptDiff)}}", "size": {{corruptDiff.Length}} }
+              ],
+              "groupInfos": [
+                {
+                  "dest": "exe.krdiff",
+                  "srcFiles": [ { "dest": "PGR.exe", "md5": "{{Md5Hex(oldExe)}}", "size": {{oldExe.Length}} } ],
+                  "dstFiles": [ { "dest": "PGR.exe", "md5": "{{Md5Hex(newExe)}}", "size": {{newExe.Length}} } ]
+                }
+              ]
+            }
+            """;
+
+        string resourceJson = $$"""
+            {
+              "resource": [
+                { "dest": "PGR.exe", "md5": "{{Md5Hex(newExe)}}", "size": {{newExe.Length}} },
+                { "dest": "version.json", "md5": "{{Md5Hex(versionBytes)}}", "size": {{versionBytes.Length}} }
+              ]
+            }
+            """;
+
+        server.MapJson("/launcher/game/G143/50015_TestToken123/index.json", indexJson);
+        server.MapJson("/launcher/game/G143/patch_4.9_4.10/patchIndex.json", patchIndexJson);
+        server.MapBytes("/launcher/game/G143/patch_4.9_4.10/files/exe.krdiff", corruptDiff);
+        server.MapJson("/launcher/game/G143/4.10.0/resource.json", resourceJson);
+        server.MapBytes("/launcher/game/G143/4.10.0/resources/PGR.exe", newExe);
+        server.MapBytes("/launcher/game/G143/4.10.0/resources/version.json", versionBytes);
+
+        using HttpClient http = CreateNoAutoDecompressHttpClient();
+        var store = new PgrPluginSettingsStore(_settingsDir);
+        using var gm = new PgrGameManager(CreateMockRegion(server.BaseUri.ToString()), store, http);
+        gm.SetGamePath(_gameDir);
+
+        using var installer = new PgrGameInstaller(gm, http, _cacheDir);
+        await installer.StartUpdateInternalAsync(null, null, CancellationToken.None);
+
+        Assert.Equal(newExe, File.ReadAllBytes(Path.Combine(_gameDir, "PGR.exe")));
+        Assert.Equal(1, server.GetRequestCount("/launcher/game/G143/4.10.0/resources/PGR.exe"));
+        Assert.False(Directory.Exists(Path.Combine(_gameDir, ".pgr_patch_tmp")));
+        Assert.Empty(Directory.GetFiles(_gameDir, "*.pgrbak", SearchOption.AllDirectories));
+    }
+
+    [Fact]
+    public async Task StartUpdate_MissingPatchConfigFallsBackToFullSync_AndRejectsPathTraversalInDeleteFiles()
+    {
+        await using var server = new MockKuroServer();
+
+        byte[] oldExe = CreateDeterministicBytes(4096, 1);
+        byte[] newExe = CreateDeterministicBytes(6144, 7);
+        byte[] staleBytes = Encoding.UTF8.GetBytes("stale-tracked");
+        byte[] versionBytes = Encoding.UTF8.GetBytes("{package_version:4.10.0}");
+
+        SeedInstalledGame("4.8.0", new Dictionary<string, byte[]>
+        {
+            ["PGR.exe"] = oldExe,
+            ["PGR_Data/stale.bin"] = staleBytes
+        });
+
+        var staleInfo = new FileInfo(Path.Combine(_gameDir, "PGR_Data", "stale.bin"));
+        var cache = new PgrFileHashCache("PgrPatchTest", _cacheDir);
+        cache.SetVerifiedMd5("PGR_Data/stale.bin", staleInfo.Length, staleInfo.LastWriteTimeUtc.Ticks, Md5Hex(staleBytes));
+        cache.Save();
+
+        // Only patchConfig for 4.9.0 exists; installed 4.8.0 has no transition
+        string indexJson = $$"""
+            {
+              "default": {
+                "cdnList": [{ "url": "{{server.BaseUri}}", "P": 1000 }],
+                "version": "4.10.0",
+                "resources": "launcher/game/G143/4.10.0/resource.json",
+                "resourcesBasePath": "launcher/game/G143/4.10.0/resources/",
+                "config": {
+                  "version": "4.10.0",
+                  "patchConfig": [
+                    { "version": "4.9.0", "indexFile": "launcher/game/G143/patch_4.9_4.10/patchIndex.json", "baseUrl": "launcher/game/G143/patch_4.9_4.10/files/" }
+                  ]
+                }
+              }
+            }
+            """;
+
+        string resourceJson = $$"""
+            {
+              "resource": [
+                { "dest": "PGR.exe", "md5": "{{Md5Hex(newExe)}}", "size": {{newExe.Length}} },
+                { "dest": "version.json", "md5": "{{Md5Hex(versionBytes)}}", "size": {{versionBytes.Length}} }
+              ]
+            }
+            """;
+
+        server.MapJson("/launcher/game/G143/50015_TestToken123/index.json", indexJson);
+        server.MapJson("/launcher/game/G143/4.10.0/resource.json", resourceJson);
+        server.MapBytes("/launcher/game/G143/4.10.0/resources/PGR.exe", newExe);
+        server.MapBytes("/launcher/game/G143/4.10.0/resources/version.json", versionBytes);
+
+        using HttpClient http = CreateNoAutoDecompressHttpClient();
+        var store = new PgrPluginSettingsStore(_settingsDir);
+        using var gm = new PgrGameManager(CreateMockRegion(server.BaseUri.ToString()), store, http);
+        gm.SetGamePath(_gameDir);
+
+        using var installer = new PgrGameInstaller(gm, http, _cacheDir);
+        await installer.StartUpdateInternalAsync(null, null, CancellationToken.None);
+
+        Assert.Equal(newExe, File.ReadAllBytes(Path.Combine(_gameDir, "PGR.exe")));
+        Assert.False(File.Exists(Path.Combine(_gameDir, "PGR_Data", "stale.bin")));
+
+        // Now verify ../evil in deleteFiles[] is strictly rejected before touching disk
+        string evilTargetOutside = Path.Combine(_tempDir, "evil.txt");
+        File.WriteAllText(evilTargetOutside, "must-never-be-deleted");
+        string safeFileInside = Path.Combine(_gameDir, "PGR_Data", "keep_until_validated.dat");
+        Directory.CreateDirectory(Path.GetDirectoryName(safeFileInside)!);
+        File.WriteAllText(safeFileInside, "untouched");
+
+        SeedInstalledGame("4.9.0", new Dictionary<string, byte[]>
+        {
+            ["PGR.exe"] = oldExe
+        });
+        gm.InvalidateCache();
+        gm.LoadConfig();
+
+        string evilPatchIndexJson = """
+            {
+              "resource": [],
+              "deleteFiles": [
+                { "dest": "PGR_Data/keep_until_validated.dat" },
+                { "dest": "../evil.txt" }
+              ],
+              "groupInfos": []
+            }
+            """;
+        server.MapJson("/launcher/game/G143/patch_4.9_4.10/patchIndex.json", evilPatchIndexJson);
+
+        await Assert.ThrowsAsync<InvalidDataException>(() =>
+            installer.StartUpdateInternalAsync(null, null, CancellationToken.None));
+
+        Assert.True(File.Exists(evilTargetOutside));
+        Assert.True(File.Exists(safeFileInside));
+    }
+
+    [Fact]
+    public async Task StartUpdate_AtomicSwapFailure_RestoresPgrbakToOriginalBeforeFallback()
+    {
+        await using var server = new MockKuroServer();
+
+        byte[] oldExe = CreateDeterministicBytes(8192, 2);
+        byte[] newExe = new byte[10240];
+        Array.Copy(oldExe, 0, newExe, 0, 2048);
+        CreateDeterministicBytes(8192, 12).CopyTo(newExe.AsSpan(2048));
+        byte[] diffBytes = SyntheticHdiffBuilder.BuildHdiff13Zstd(oldExe, newExe, copyLength: 2048);
+        byte[] versionBytes = Encoding.UTF8.GetBytes("{package_version:4.10.0}");
+
+        SeedInstalledGame("4.9.0", new Dictionary<string, byte[]>
+        {
+            ["PGR.exe"] = oldExe
+        });
+
+        // Direct unit check on AtomicSwapBatchWithRollback first: verify .pgrbak restores original bytes
+        string unitTmp = Path.Combine(_tempDir, "unit_staged.bin");
+        string unitDst = Path.Combine(_tempDir, "unit_target.bin");
+        File.WriteAllBytes(unitTmp, newExe);
+        File.WriteAllBytes(unitDst, oldExe);
+
+        Assert.Throws<IOException>(() =>
+            PgrGameInstaller.AtomicSwapBatchWithRollback(
+                [new PgrGameInstaller.SwapFileOperation(unitTmp, unitDst)],
+                (staged, dst) =>
+                {
+                    Assert.True(File.Exists(dst + ".pgrbak"));
+                    throw new IOException("Simulated swap move failure");
+                }));
+
+        Assert.Equal(oldExe, File.ReadAllBytes(unitDst));
+        Assert.False(File.Exists(unitDst + ".pgrbak"));
+
+        // Now full StartUpdateAsyncInner check: fail swap -> rollback restores original -> fallback downloads full file
+        string indexJson = $$"""
+            {
+              "default": {
+                "cdnList": [{ "url": "{{server.BaseUri}}", "P": 1000 }],
+                "version": "4.10.0",
+                "resources": "launcher/game/G143/4.10.0/resource.json",
+                "resourcesBasePath": "launcher/game/G143/4.10.0/resources/",
+                "config": {
+                  "version": "4.10.0",
+                  "patchConfig": [
+                    {
+                      "version": "4.9.0",
+                      "indexFile": "launcher/game/G143/patch_4.9_4.10/patchIndex.json",
+                      "baseUrl": "launcher/game/G143/patch_4.9_4.10/files/",
+                      "size": {{diffBytes.Length}}
+                    }
+                  ]
+                }
+              }
+            }
+            """;
+
+        string patchIndexJson = $$"""
+            {
+              "resource": [
+                { "dest": "exe.krdiff", "md5": "{{Md5Hex(diffBytes)}}", "size": {{diffBytes.Length}} }
+              ],
+              "groupInfos": [
+                {
+                  "dest": "exe.krdiff",
+                  "srcFiles": [ { "dest": "PGR.exe", "md5": "{{Md5Hex(oldExe)}}", "size": {{oldExe.Length}} } ],
+                  "dstFiles": [ { "dest": "PGR.exe", "md5": "{{Md5Hex(newExe)}}", "size": {{newExe.Length}} } ]
+                }
+              ]
+            }
+            """;
+
+        string resourceJson = $$"""
+            {
+              "resource": [
+                { "dest": "PGR.exe", "md5": "{{Md5Hex(newExe)}}", "size": {{newExe.Length}} },
+                { "dest": "version.json", "md5": "{{Md5Hex(versionBytes)}}", "size": {{versionBytes.Length}} }
+              ]
+            }
+            """;
+
+        server.MapJson("/launcher/game/G143/50015_TestToken123/index.json", indexJson);
+        server.MapJson("/launcher/game/G143/patch_4.9_4.10/patchIndex.json", patchIndexJson);
+        server.MapBytes("/launcher/game/G143/patch_4.9_4.10/files/exe.krdiff", diffBytes);
+        server.MapJson("/launcher/game/G143/4.10.0/resource.json", resourceJson);
+        server.MapBytes("/launcher/game/G143/4.10.0/resources/PGR.exe", newExe);
+        server.MapBytes("/launcher/game/G143/4.10.0/resources/version.json", versionBytes);
+
+        using HttpClient http = CreateNoAutoDecompressHttpClient();
+        var store = new PgrPluginSettingsStore(_settingsDir);
+        using var gm = new PgrGameManager(CreateMockRegion(server.BaseUri.ToString()), store, http);
+        gm.SetGamePath(_gameDir);
+
+        bool sawOriginalRestoredAfterRollback = false;
+        using var installer = new PgrGameInstaller(gm, http, _cacheDir)
+        {
+            OnBeforeSwapDestinationMove = (_, dst) =>
+            {
+                if (Path.GetFileName(dst).Equals("PGR.exe", StringComparison.OrdinalIgnoreCase))
+                {
+                    Assert.True(File.Exists(dst + ".pgrbak"));
+                    throw new IOException("Simulated swap failure on PGR.exe");
+                }
+            }
+        };
+
+        // Intercept fallback download request to confirm PGR.exe was already restored before fallback ran
+        server.MapHandler("/launcher/game/G143/4.10.0/resources/PGR.exe", async ctx =>
+        {
+            string liveExePath = Path.Combine(_gameDir, "PGR.exe");
+            sawOriginalRestoredAfterRollback = File.Exists(liveExePath) &&
+                                               !File.Exists(liveExePath + ".pgrbak") &&
+                                               File.ReadAllBytes(liveExePath).AsSpan().SequenceEqual(oldExe);
+
+            ctx.Response.StatusCode = 200;
+            ctx.Response.ContentLength64 = newExe.Length;
+            await ctx.Response.OutputStream.WriteAsync(newExe).ConfigureAwait(false);
+        });
+
+        await installer.StartUpdateInternalAsync(null, null, CancellationToken.None);
+
+        Assert.True(sawOriginalRestoredAfterRollback);
+        Assert.Equal(newExe, File.ReadAllBytes(Path.Combine(_gameDir, "PGR.exe")));
+        Assert.Empty(Directory.GetFiles(_gameDir, "*.pgrbak", SearchOption.AllDirectories));
+    }
+
+    [Fact]
+    public async Task StartPreloadThenUpdate_StagesWithoutModifyingLiveFiles_AndUpdateConsumesStagedFilesWithoutRedownload()
+    {
+        await using var server = new MockKuroServer();
+
+        byte[] oldExe = CreateDeterministicBytes(10 * 1024, 5);
+        byte[] newExe = new byte[12 * 1024];
+        Array.Copy(oldExe, 0, newExe, 0, 2048);
+        CreateDeterministicBytes(10 * 1024, 15).CopyTo(newExe.AsSpan(2048));
+        byte[] diffBytes = SyntheticHdiffBuilder.BuildHdiff13Zstd(oldExe, newExe, copyLength: 2048);
+        byte[] newVersionBytes = Encoding.UTF8.GetBytes("{package_version:4.10.0}");
+
+        SeedInstalledGame("4.9.0", new Dictionary<string, byte[]>
+        {
+            ["PGR.exe"] = oldExe
+        });
+
+        string preloadIndexJson = $$"""
+            {
+              "default": {
+                "cdnList": [{ "url": "{{server.BaseUri}}", "P": 1000 }],
+                "version": "4.9.0",
+                "resources": "launcher/game/G143/4.9.0/resource.json",
+                "resourcesBasePath": "launcher/game/G143/4.9.0/resources/"
+              },
+              "predownload": {
+                "cdnList": [{ "url": "{{server.BaseUri}}", "P": 1000 }],
+                "version": "4.10.0",
+                "resources": "launcher/game/G143/4.10.0/resource.json",
+                "resourcesBasePath": "launcher/game/G143/4.10.0/resources/",
+                "config": {
+                  "version": "4.10.0",
+                  "patchConfig": [
+                    {
+                      "version": "4.9.0",
+                      "indexFile": "launcher/game/G143/patch_4.9_4.10/patchIndex.json",
+                      "baseUrl": "launcher/game/G143/patch_4.9_4.10/files/",
+                      "size": {{diffBytes.Length + newVersionBytes.Length}}
+                    }
+                  ]
+                }
+              }
+            }
+            """;
+
+        string patchIndexJson = $$"""
+            {
+              "resource": [
+                { "dest": "exe.krdiff", "md5": "{{Md5Hex(diffBytes)}}", "size": {{diffBytes.Length}} },
+                { "dest": "version.json", "md5": "{{Md5Hex(newVersionBytes)}}", "size": {{newVersionBytes.Length}} }
+              ],
+              "groupInfos": [
+                {
+                  "dest": "exe.krdiff",
+                  "srcFiles": [ { "dest": "PGR.exe", "md5": "{{Md5Hex(oldExe)}}", "size": {{oldExe.Length}} } ],
+                  "dstFiles": [ { "dest": "PGR.exe", "md5": "{{Md5Hex(newExe)}}", "size": {{newExe.Length}} } ]
+                }
+              ]
+            }
+            """;
+
+        server.MapJson("/launcher/game/G143/50015_TestToken123/index.json", preloadIndexJson);
+        server.MapJson("/launcher/game/G143/patch_4.9_4.10/patchIndex.json", patchIndexJson);
+        server.MapBytes("/launcher/game/G143/patch_4.9_4.10/files/exe.krdiff", diffBytes);
+        server.MapBytes("/launcher/game/G143/patch_4.9_4.10/files/version.json", newVersionBytes);
+
+        using HttpClient http = CreateNoAutoDecompressHttpClient();
+        var store = new PgrPluginSettingsStore(_settingsDir);
+        using var gm = new PgrGameManager(CreateMockRegion(server.BaseUri.ToString()), store, http);
+        gm.SetGamePath(_gameDir);
+
+        using var installer = new PgrGameInstaller(gm, http, _cacheDir);
+
+        long expectedPreloadSize = diffBytes.Length + newVersionBytes.Length;
+        Assert.Equal(expectedPreloadSize, await installer.GetGameSizeInternalAsync(GameInstallerKind.Preload, CancellationToken.None));
+        Assert.Equal(0L, await installer.GetGameDownloadedSizeInternalAsync(GameInstallerKind.Preload, CancellationToken.None));
+
+        await installer.StartPreloadInternalAsync(null, null, CancellationToken.None);
+
+        // Live files MUST remain untouched during preload
+        Assert.Equal(oldExe, File.ReadAllBytes(Path.Combine(_gameDir, "PGR.exe")));
+        Assert.Equal("{package_version:4.9.0}", File.ReadAllText(Path.Combine(_gameDir, "version.json")));
+
+        // Staging files & manifest MUST exist
+        string stagingDir = Path.Combine(_gameDir, ".pgr_predownload", "4.10.0");
+        Assert.True(File.Exists(Path.Combine(stagingDir, "exe.krdiff")));
+        Assert.True(File.Exists(Path.Combine(stagingDir, "version.json")));
+        string manifestPath = Path.Combine(stagingDir, "staging-manifest.json");
+        Assert.True(File.Exists(manifestPath));
+
+        PgrPreloadStagingManifest? manifest = JsonSerializer.Deserialize(
+            File.ReadAllBytes(manifestPath),
+            PgrJsonContext.Default.PgrPreloadStagingManifest);
+        Assert.NotNull(manifest);
+        Assert.Equal("4.10.0", manifest!.TargetVersion);
+        Assert.Equal("4.9.0", manifest.SourceVersion);
+        Assert.Contains("exe.krdiff", manifest.Entries);
+        Assert.Contains("version.json", manifest.Entries);
+
+        Assert.Equal(expectedPreloadSize, await installer.GetGameDownloadedSizeInternalAsync(GameInstallerKind.Preload, CancellationToken.None));
+
+        // Now promote 4.10.0 to default channel and reset request counters
+        string liveIndexJson = $$"""
+            {
+              "default": {
+                "cdnList": [{ "url": "{{server.BaseUri}}", "P": 1000 }],
+                "version": "4.10.0",
+                "resources": "launcher/game/G143/4.10.0/resource.json",
+                "resourcesBasePath": "launcher/game/G143/4.10.0/resources/",
+                "config": {
+                  "version": "4.10.0",
+                  "patchConfig": [
+                    {
+                      "version": "4.9.0",
+                      "indexFile": "launcher/game/G143/patch_4.9_4.10/patchIndex.json",
+                      "baseUrl": "launcher/game/G143/patch_4.9_4.10/files/",
+                      "size": {{expectedPreloadSize}}
+                    }
+                  ]
+                }
+              }
+            }
+            """;
+
+        server.MapJson("/launcher/game/G143/50015_TestToken123/index.json", liveIndexJson);
+        server.ResetRequestCounts();
+        gm.InvalidateCache();
+
+        await installer.StartUpdateInternalAsync(null, null, CancellationToken.None);
+
+        // Zero re-downloads of pre-staged files
+        Assert.Equal(0, server.GetRequestCount("/launcher/game/G143/patch_4.9_4.10/files/exe.krdiff"));
+        Assert.Equal(0, server.GetRequestCount("/launcher/game/G143/patch_4.9_4.10/files/version.json"));
+
+        Assert.Equal(newExe, File.ReadAllBytes(Path.Combine(_gameDir, "PGR.exe")));
+        Assert.Equal(newVersionBytes, File.ReadAllBytes(Path.Combine(_gameDir, "version.json")));
+        Assert.False(Directory.Exists(stagingDir));
+    }
+
+    [Fact]
+    public async Task StartUpdate_AdversarialPathsInKrzipAndGroupInfos_RejectBeforeAnyDiskIo()
+    {
+        await using var server = new MockKuroServer();
+
+        byte[] oldExe = CreateDeterministicBytes(4096, 1);
+        SeedInstalledGame("4.9.0", new Dictionary<string, byte[]>
+        {
+            ["PGR.exe"] = oldExe
+        });
+
+        byte[] evilZip = CreateZipArchiveBytes(
+            ("PGR_Data/ok.txt", Encoding.UTF8.GetBytes("ok")),
+            ("../evil_from_zip.txt", Encoding.UTF8.GetBytes("evil")));
+
+        string indexJson = $$"""
+            {
+              "default": {
+                "cdnList": [{ "url": "{{server.BaseUri}}", "P": 1000 }],
+                "version": "4.10.0",
+                "resources": "launcher/game/G143/4.10.0/resource.json",
+                "resourcesBasePath": "launcher/game/G143/4.10.0/resources/",
+                "config": {
+                  "version": "4.10.0",
+                  "patchConfig": [
+                    {
+                      "version": "4.9.0",
+                      "indexFile": "launcher/game/G143/patch_4.9_4.10/patchIndex.json",
+                      "baseUrl": "launcher/game/G143/patch_4.9_4.10/files/"
+                    }
+                  ]
+                }
+              }
+            }
+            """;
+
+        string zipPatchIndexJson = $$"""
+            {
+              "resource": [
+                { "dest": "evil.krzip", "md5": "{{Md5Hex(evilZip)}}", "size": {{evilZip.Length}} }
+              ]
+            }
+            """;
+
+        server.MapJson("/launcher/game/G143/50015_TestToken123/index.json", indexJson);
+        server.MapJson("/launcher/game/G143/patch_4.9_4.10/patchIndex.json", zipPatchIndexJson);
+        server.MapBytes("/launcher/game/G143/patch_4.9_4.10/files/evil.krzip", evilZip);
+
+        using HttpClient http = CreateNoAutoDecompressHttpClient();
+        var store = new PgrPluginSettingsStore(_settingsDir);
+        using var gm = new PgrGameManager(CreateMockRegion(server.BaseUri.ToString()), store, http);
+        gm.SetGamePath(_gameDir);
+
+        using var installer = new PgrGameInstaller(gm, http, _cacheDir);
+
+        await Assert.ThrowsAsync<InvalidDataException>(() =>
+            installer.StartUpdateInternalAsync(null, null, CancellationToken.None));
+
+        Assert.False(File.Exists(Path.Combine(_tempDir, "evil_from_zip.txt")));
+        Assert.False(File.Exists(Path.Combine(_gameDir, "PGR_Data", "ok.txt")));
+
+        string evilGroupPatchIndexJson = """
+            {
+              "resource": [],
+              "groupInfos": [
+                {
+                  "dest": "exe.krdiff",
+                  "srcFiles": [ { "dest": "PGR.exe", "md5": "abc", "size": 4096 } ],
+                  "dstFiles": [ { "dest": "../escaped.exe", "md5": "def", "size": 4096 } ]
+                }
+              ]
+            }
+            """;
+        server.MapJson("/launcher/game/G143/patch_4.9_4.10/patchIndex.json", evilGroupPatchIndexJson);
+
+        await Assert.ThrowsAsync<InvalidDataException>(() =>
+            installer.StartUpdateInternalAsync(null, null, CancellationToken.None));
+        Assert.False(File.Exists(Path.Combine(_tempDir, "escaped.exe")));
+    }
+
+    [Fact]
+    public async Task StartUpdate_SourceMd5Mismatch_FallsBackToResourceJsonDownload()
+    {
+        await using var server = new MockKuroServer();
+
+        byte[] expectedOldExe = CreateDeterministicBytes(8192, 10);
+        byte[] corruptedOnDiskExe = CreateDeterministicBytes(8192, 99);
+        byte[] newExe = CreateDeterministicBytes(8192, 20);
+        byte[] diffBytes = SyntheticHdiffBuilder.BuildHdiff13Zstd(expectedOldExe, newExe, copyLength: 1024);
+        byte[] versionBytes = Encoding.UTF8.GetBytes("{package_version:4.10.0}");
+
+        SeedInstalledGame("4.9.0", new Dictionary<string, byte[]>
+        {
+            ["PGR.exe"] = corruptedOnDiskExe
+        });
+
+        string indexJson = $$"""
+            {
+              "default": {
+                "cdnList": [{ "url": "{{server.BaseUri}}", "P": 1000 }],
+                "version": "4.10.0",
+                "resources": "launcher/game/G143/4.10.0/resource.json",
+                "resourcesBasePath": "launcher/game/G143/4.10.0/resources/",
+                "config": {
+                  "version": "4.10.0",
+                  "patchConfig": [
+                    {
+                      "version": "4.9.0",
+                      "indexFile": "launcher/game/G143/patch_4.9_4.10/patchIndex.json",
+                      "baseUrl": "launcher/game/G143/patch_4.9_4.10/files/",
+                      "size": {{diffBytes.Length}}
+                    }
+                  ]
+                }
+              }
+            }
+            """;
+
+        string patchIndexJson = $$"""
+            {
+              "resource": [
+                { "dest": "exe.krdiff", "md5": "{{Md5Hex(diffBytes)}}", "size": {{diffBytes.Length}} }
+              ],
+              "groupInfos": [
+                {
+                  "dest": "exe.krdiff",
+                  "srcFiles": [ { "dest": "PGR.exe", "md5": "{{Md5Hex(expectedOldExe)}}", "size": {{expectedOldExe.Length}} } ],
+                  "dstFiles": [ { "dest": "PGR.exe", "md5": "{{Md5Hex(newExe)}}", "size": {{newExe.Length}} } ]
+                }
+              ]
+            }
+            """;
+
+        string resourceJson = $$"""
+            {
+              "resource": [
+                { "dest": "PGR.exe", "md5": "{{Md5Hex(newExe)}}", "size": {{newExe.Length}} },
+                { "dest": "version.json", "md5": "{{Md5Hex(versionBytes)}}", "size": {{versionBytes.Length}} }
+              ]
+            }
+            """;
+
+        server.MapJson("/launcher/game/G143/50015_TestToken123/index.json", indexJson);
+        server.MapJson("/launcher/game/G143/patch_4.9_4.10/patchIndex.json", patchIndexJson);
+        server.MapBytes("/launcher/game/G143/patch_4.9_4.10/files/exe.krdiff", diffBytes);
+        server.MapJson("/launcher/game/G143/4.10.0/resource.json", resourceJson);
+        server.MapBytes("/launcher/game/G143/4.10.0/resources/PGR.exe", newExe);
+        server.MapBytes("/launcher/game/G143/4.10.0/resources/version.json", versionBytes);
+
+        using HttpClient http = CreateNoAutoDecompressHttpClient();
+        var store = new PgrPluginSettingsStore(_settingsDir);
+        using var gm = new PgrGameManager(CreateMockRegion(server.BaseUri.ToString()), store, http);
+        gm.SetGamePath(_gameDir);
+
+        using var installer = new PgrGameInstaller(gm, http, _cacheDir);
+        await installer.StartUpdateInternalAsync(null, null, CancellationToken.None);
+
+        Assert.Equal(newExe, File.ReadAllBytes(Path.Combine(_gameDir, "PGR.exe")));
+        Assert.Equal(1, server.GetRequestCount("/launcher/game/G143/4.10.0/resources/PGR.exe"));
+    }
+
+    [Fact]
+    public void HPatchZNative_PatchSectionStreamAndMismatchClassifier_EnforceBoundsAndDetectMismatch()
+    {
+        string path = Path.Combine(_tempDir, "sections.bin");
+        File.WriteAllBytes(path, Encoding.ASCII.GetBytes("AAAA_SECTION1BBBB_SECTION2"));
+
+        using (var section1 = new HPatchZNative.PatchSectionStream(path, sectionOffset: 0, sectionLength: 13))
+        {
+            byte[] buf = new byte[64];
+            int read = section1.Read(buf, 0, buf.Length);
+            Assert.Equal(13, read);
+            Assert.Equal("AAAA_SECTION1", Encoding.ASCII.GetString(buf, 0, read));
+            Assert.Equal(0, section1.Read(buf, 0, buf.Length));
+        }
+
+        Assert.True(HPatchZNative.IsLikelySourceDataMismatch(
+            new InvalidOperationException("[HDIFF_PatchInputSizeMismatched] Input file size does not match")));
+        Assert.True(HPatchZNative.IsLikelySourceDataMismatch(new FileNotFoundException("missing")));
+        Assert.False(HPatchZNative.IsLikelySourceDataMismatch(new InvalidOperationException("generic network timeout")));
+    }
+
+    private static class SyntheticHdiffBuilder
+    {
+        public static byte[] BuildHdiff13Zstd(byte[] oldBytes, byte[] newBytes, int copyLength)
+        {
+            byte[] body = BuildHdiff13Body(oldBytes.Length, newBytes, copyLength);
+            byte[] sig = "HDIFF13&zstd\0"u8.ToArray();
+
+            using var ms = new MemoryStream(sig.Length + body.Length);
+            ms.Write(sig);
+            ms.Write(body);
+            return ms.ToArray();
+        }
+
+        public static byte[] BuildKuroHdiff19DirZstd(string relativePath, byte[] oldBytes, byte[] newBytes, int copyLength)
+        {
+            byte[] pathBytes = Encoding.UTF8.GetBytes(relativePath + "\0");
+            using var headMs = new MemoryStream();
+            headMs.Write(pathBytes);
+            headMs.Write(pathBytes);
+            WriteLong7Bit(headMs, 0);
+            WriteLong7Bit(headMs, 0);
+            // Kuro Games directory header extensions
+            WriteLong7Bit(headMs, oldBytes.Length);
+            WriteLong7Bit(headMs, newBytes.Length);
+            WriteLong7Bit(headMs, 0);
+            byte[] headRaw = headMs.ToArray();
+
+            using var diffMs = new MemoryStream();
+            diffMs.Write("HDIFF19&zstd\0"u8);
+            diffMs.WriteByte(1); // isInputDir
+            diffMs.WriteByte(1); // isOutputDir
+            WriteLong7Bit(diffMs, 1); // inputPathCount
+            WriteLong7Bit(diffMs, pathBytes.Length);
+            WriteLong7Bit(diffMs, 1); // outputPathCount
+            WriteLong7Bit(diffMs, pathBytes.Length);
+            WriteLong7Bit(diffMs, 1); // inputRefFileCount
+            WriteLong7Bit(diffMs, oldBytes.Length);
+            WriteLong7Bit(diffMs, 1); // outputRefFileCount
+            WriteLong7Bit(diffMs, newBytes.Length);
+            WriteLong7Bit(diffMs, 0); // sameFilePairCount
+            WriteLong7Bit(diffMs, 0); // sameFileTotalSize
+            WriteLong7Bit(diffMs, 0); // newExecuteCount
+            WriteLong7Bit(diffMs, 0); // privateReservedDataSize
+            WriteLong7Bit(diffMs, 0); // privateExternDataSize
+            WriteLong7Bit(diffMs, 0); // externDataSize
+            WriteLong7Bit(diffMs, headRaw.Length);
+            WriteLong7Bit(diffMs, 0); // headDataCompressedSize
+            WriteLong7Bit(diffMs, 0); // checksumByteSize
+            diffMs.Write(headRaw);
+            diffMs.Write("HDIFF13&zstd\0"u8);
+            diffMs.Write(BuildHdiff13Body(oldBytes.Length, newBytes, copyLength));
+            return diffMs.ToArray();
+        }
+
+        private static byte[] BuildHdiff13Body(long oldLen, byte[] newBytes, int copyLength)
+        {
+            using var coverMs = new MemoryStream();
+            WriteLong7BitWithTag(coverMs, 0, tagBit: 1, tagValue: 0);
+            WriteLong7Bit(coverMs, 0);
+            WriteLong7Bit(coverMs, copyLength);
+            byte[] coverRaw = coverMs.ToArray();
+            byte[] coverZstd = CompressZstd(coverRaw);
+
+            using var rleCtrlMs = new MemoryStream();
+            if (newBytes.Length > 0)
+            {
+                WriteLong7BitWithTag(rleCtrlMs, newBytes.Length - 1, tagBit: 2, tagValue: 0);
+            }
+
+            byte[] rleCtrlRaw = rleCtrlMs.ToArray();
+            byte[] rleCtrlZstd = rleCtrlRaw.Length > 0 ? CompressZstd(rleCtrlRaw) : [];
+
+            byte[] newDiffRaw = newBytes[copyLength..];
+            byte[] newDiffZstd = newDiffRaw.Length > 0 ? CompressZstd(newDiffRaw) : [];
+
+            using var bodyMs = new MemoryStream();
+            WriteLong7Bit(bodyMs, newBytes.Length);
+            WriteLong7Bit(bodyMs, oldLen);
+            WriteLong7Bit(bodyMs, 1); // coverCount
+            WriteLong7Bit(bodyMs, coverRaw.Length);
+            WriteLong7Bit(bodyMs, coverZstd.Length);
+            WriteLong7Bit(bodyMs, rleCtrlRaw.Length);
+            WriteLong7Bit(bodyMs, rleCtrlZstd.Length);
+            WriteLong7Bit(bodyMs, 0);
+            WriteLong7Bit(bodyMs, 0);
+            WriteLong7Bit(bodyMs, newDiffRaw.Length);
+            WriteLong7Bit(bodyMs, newDiffZstd.Length);
+            bodyMs.Write(coverZstd);
+            bodyMs.Write(rleCtrlZstd);
+            bodyMs.Write(newDiffZstd);
+            return bodyMs.ToArray();
+        }
+
+        private static byte[] CompressZstd(byte[] data)
+        {
+            using var ms = new MemoryStream();
+            using (var zstd = new ZstandardStream(ms, CompressionMode.Compress, leaveOpen: true))
+            {
+                zstd.Write(data, 0, data.Length);
+            }
+
+            return ms.ToArray();
+        }
+
+        private static void WriteLong7Bit(Stream stream, long value) =>
+            WriteLong7BitWithTag(stream, value, tagBit: 0, tagValue: 0);
+
+        private static void WriteLong7BitWithTag(Stream stream, long value, int tagBit, int tagValue)
+        {
+            int firstBits = 7 - tagBit;
+            long firstMask = (1L << firstBits) - 1L;
+            if (value <= firstMask)
+            {
+                byte b = (byte)(((tagValue << (8 - tagBit)) & 0xFF) | (int)value);
+                stream.WriteByte(b);
+                return;
+            }
+
+            long v = value;
+            var chunks = new List<int>();
+            while (v > firstMask)
+            {
+                chunks.Add((int)(v & 0x7FL));
+                v >>= 7;
+            }
+
+            byte b0 = (byte)(((tagValue << (8 - tagBit)) & 0xFF) | (1 << firstBits) | (int)v);
+            stream.WriteByte(b0);
+            for (int i = chunks.Count - 1; i >= 0; i--)
+            {
+                int cont = i > 0 ? 0x80 : 0;
+                stream.WriteByte((byte)(cont | chunks[i]));
+            }
+        }
+    }
+}

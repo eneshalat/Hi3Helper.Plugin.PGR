@@ -135,10 +135,7 @@ internal partial class PgrGameInstaller : GameInstallerBase, IDisposable
             }
             case GameInstallerKind.Preload:
             {
-                KuroChannelConfig? preloadChannel = _gameManager.CachedIndex?.Predownload;
-                return preloadChannel?.Config is not null
-                    ? (long)Math.Min(preloadChannel.Config.Size, (ulong)long.MaxValue)
-                    : 0L;
+                return await GetPreloadSizeAsync(token).ConfigureAwait(false);
             }
             default:
                 return 0L;
@@ -154,6 +151,11 @@ internal partial class PgrGameInstaller : GameInstallerBase, IDisposable
         if (string.IsNullOrWhiteSpace(installDir) || !Directory.Exists(installDir))
         {
             return 0L;
+        }
+
+        if (gameInstallerKind == GameInstallerKind.Preload)
+        {
+            return await GetPreloadDownloadedSizeAsync(installDir, token).ConfigureAwait(false);
         }
 
         if (gameInstallerKind is not (GameInstallerKind.Install or GameInstallerKind.Update))
@@ -213,6 +215,33 @@ internal partial class PgrGameInstaller : GameInstallerBase, IDisposable
         (IReadOnlyList<string> cdnRoots, string basePath, List<ValidatedResourceItem> items) =
             await LoadAndValidateChannelResourcesAsync(installDir, preload: false, token).ConfigureAwait(false);
 
+        await SyncResourceItemsAsync(
+            installDir,
+            preloadDir: null,
+            cdnRoots,
+            basePath,
+            items,
+            removeStaleTrackedFiles: false,
+            finalizeVersion: true,
+            isUpdate: false,
+            progressDelegate,
+            progressStateDelegate,
+            token).ConfigureAwait(false);
+    }
+
+    private async Task SyncResourceItemsAsync(
+        string installDir,
+        string? preloadDir,
+        IReadOnlyList<string> cdnRoots,
+        string basePath,
+        List<ValidatedResourceItem> items,
+        bool removeStaleTrackedFiles,
+        bool finalizeVersion,
+        bool isUpdate,
+        InstallProgressDelegate? progressDelegate,
+        InstallProgressStateDelegate? progressStateDelegate,
+        CancellationToken token)
+    {
         Directory.CreateDirectory(installDir);
 
         long totalBytes = SumEntrySizes(items);
@@ -223,9 +252,12 @@ internal partial class PgrGameInstaller : GameInstallerBase, IDisposable
         progressStateDelegate?.Invoke(InstallProgressState.Verify);
 
         var itemsToDownload = new List<ValidatedResourceItem>();
+        var manifestKeys = new HashSet<string>(items.Count, StringComparer.OrdinalIgnoreCase);
+
         foreach (ValidatedResourceItem item in items)
         {
             token.ThrowIfCancellationRequested();
+            manifestKeys.Add(item.RelativeKey);
 
             long expectedSize = (long)Math.Min(item.Entry.Size, (ulong)long.MaxValue);
             if (await IsExistingFileValidAsync(item.RelativeKey, item.FullPath, expectedSize, item.Entry.Md5, token).ConfigureAwait(false))
@@ -236,8 +268,40 @@ internal partial class PgrGameInstaller : GameInstallerBase, IDisposable
                 continue;
             }
 
-            downloadedBytes += GetValidPartialDownloadLength(item.FullPath, expectedSize);
+            string? preloadedPath = await TryGetValidPreloadedFileAsync(
+                preloadDir,
+                item.RelativeKey,
+                expectedSize,
+                item.Entry.Md5,
+                token).ConfigureAwait(false);
 
+            if (preloadedPath is not null)
+            {
+                string tmpCopyPath = item.FullPath + ".pgrstage.tmp";
+                Directory.CreateDirectory(Path.GetDirectoryName(item.FullPath)!);
+                File.Copy(preloadedPath, tmpCopyPath, overwrite: true);
+                try
+                {
+                    AtomicSwapBatchWithRollback([new SwapFileOperation(tmpCopyPath, item.FullPath)], OnBeforeSwapDestinationMove);
+                }
+                finally
+                {
+                    DeleteFileIfExists(tmpCopyPath);
+                }
+
+                var preloadedInfo = new FileInfo(item.FullPath);
+                string preloadedMd5 = !string.IsNullOrWhiteSpace(item.Entry.Md5)
+                    ? item.Entry.Md5.Trim().ToLowerInvariant()
+                    : await ComputeFileMd5HexAsync(item.FullPath, token).ConfigureAwait(false);
+                _hashCache.SetVerifiedMd5(item.RelativeKey, preloadedInfo.Length, preloadedInfo.LastWriteTimeUtc.Ticks, preloadedMd5);
+
+                downloadedBytes += expectedSize;
+                downloadedCount++;
+                ReportProgress(progressDelegate, downloadedBytes, totalBytes, downloadedCount, totalCount, 1, 2);
+                continue;
+            }
+
+            downloadedBytes += GetValidPartialDownloadLength(item.FullPath, expectedSize);
             itemsToDownload.Add(item);
         }
 
@@ -287,28 +351,34 @@ internal partial class PgrGameInstaller : GameInstallerBase, IDisposable
             }
         }
 
-        _hashCache.Save();
-        FinalizeInstalledVersionConfig(installDir);
+        if (removeStaleTrackedFiles)
+        {
+            foreach (string trackedKey in _hashCache.GetAllTrackedKeys())
+            {
+                token.ThrowIfCancellationRequested();
+                if (manifestKeys.Contains(trackedKey))
+                {
+                    continue;
+                }
 
-        ReportProgress(progressDelegate, totalBytes, totalBytes, totalCount, totalCount, 2, 2);
-        progressStateDelegate?.Invoke(InstallProgressState.Completed);
-    }
+                if (SafePathValidator.TryResolveSafePath(installDir, trackedKey, out string stalePath))
+                {
+                    DeleteFileIfExists(stalePath);
+                    DeleteFileIfExists(stalePath + PartialDownloadExtension);
+                    PruneEmptyParentDirectories(stalePath, installDir);
+                }
 
-    protected override Task StartUpdateAsyncInner(
-        InstallProgressDelegate? progressDelegate,
-        InstallProgressStateDelegate? progressStateDelegate,
-        CancellationToken token)
-    {
-        return StartInstallAsyncInner(progressDelegate, progressStateDelegate, token);
-    }
+                _hashCache.Remove(trackedKey);
+            }
+        }
 
-    protected override Task StartPreloadAsyncInner(
-        InstallProgressDelegate? progressDelegate,
-        InstallProgressStateDelegate? progressStateDelegate,
-        CancellationToken token)
-    {
-        token.ThrowIfCancellationRequested();
-        return Task.CompletedTask;
+        if (finalizeVersion)
+        {
+            _hashCache.Save();
+            FinalizeInstalledVersionConfig(installDir, isUpdate);
+            ReportProgress(progressDelegate, totalBytes, totalBytes, totalCount, totalCount, 2, 2);
+            progressStateDelegate?.Invoke(InstallProgressState.Completed);
+        }
     }
 
     protected override async Task UninstallAsyncInner(CancellationToken token)
@@ -489,17 +559,34 @@ internal partial class PgrGameInstaller : GameInstallerBase, IDisposable
         return (cdnRoots, basePath, validated);
     }
 
-    private void FinalizeInstalledVersionConfig(string installDir)
+    private void FinalizeInstalledVersionConfig(string installDir, bool isUpdate = false)
     {
-        string? detected = UnityVersionReader.DetectInstalledVersion(installDir);
-        GameVersion targetVersion;
-        if (PgrVersionComparer.TryParseGameVersion(detected, out GameVersion parsedDetected))
+        GameVersion targetVersion = GameVersion.Empty;
+
+        if (isUpdate)
         {
-            targetVersion = parsedDetected;
+            _gameManager.GetApiGameVersion(out targetVersion);
+
+            string? diskVersion = UnityVersionReader.TryReadRootVersionJson(installDir)
+                ?? UnityVersionReader.TryReadUnityGlobalGameManagersVersion(installDir);
+
+            if (PgrVersionComparer.TryParseGameVersion(diskVersion, out GameVersion parsedDisk) &&
+                (targetVersion == GameVersion.Empty || PgrVersionComparer.Compare(parsedDisk, targetVersion) >= 0))
+            {
+                targetVersion = parsedDisk;
+            }
         }
         else
         {
-            _gameManager.GetApiGameVersion(out targetVersion);
+            string? detected = UnityVersionReader.DetectInstalledVersion(installDir);
+            if (PgrVersionComparer.TryParseGameVersion(detected, out GameVersion parsedDetected))
+            {
+                targetVersion = parsedDetected;
+            }
+            else
+            {
+                _gameManager.GetApiGameVersion(out targetVersion);
+            }
         }
 
         if (targetVersion != GameVersion.Empty)
@@ -507,6 +594,42 @@ internal partial class PgrGameInstaller : GameInstallerBase, IDisposable
             _gameManager.SetCurrentGameVersion(in targetVersion);
             _gameManager.SaveConfig();
         }
+    }
+
+    private IReadOnlyList<string> ResolveChannelCdnRoots(KuroChannelConfig channel)
+    {
+        IReadOnlyList<string> cdnRoots = KuroApiClient.OrderCdnRoots(channel.CdnList);
+        if (cdnRoots.Count == 0)
+        {
+            cdnRoots = _gameManager.ActiveCdnRoots;
+        }
+
+        if (cdnRoots.Count == 0)
+        {
+            throw new InvalidDataException("Kuro index response does not contain any valid CDN roots.");
+        }
+
+        return cdnRoots;
+    }
+
+    private static string? ResolveChannelVersionDirectory(KuroChannelConfig channel, string? canonicalVersion)
+    {
+        string? raw = !string.IsNullOrWhiteSpace(canonicalVersion)
+            ? canonicalVersion.Trim()
+            : (!string.IsNullOrWhiteSpace(channel.Version) ? channel.Version.Trim() : channel.Config?.Version?.Trim());
+
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return null;
+        }
+
+        string normalized = SafePathValidator.NormalizeRelativeKey(raw);
+        if (normalized.Contains('/'))
+        {
+            throw new InvalidDataException($"Invalid version directory name: '{raw}'.");
+        }
+
+        return normalized;
     }
 
     private static string ResolveEntryRelativeUrl(string resourcesBasePath, string normalizedDest, string? fromFolder)

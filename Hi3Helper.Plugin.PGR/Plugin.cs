@@ -17,6 +17,8 @@ public partial class PgrPlugin : PluginBase, IDisposable
 
     private readonly PgrPluginSettingsStore _settingsStore;
     private readonly PluginPresetConfigBase[] _presets;
+    private PgrPluginSelfUpdate? _selfUpdaterInstance;
+    private int _disposed;
 
     public PgrPlugin()
     {
@@ -59,8 +61,30 @@ public partial class PgrPlugin : PluginBase, IDisposable
         result = _presets[index];
     }
 
-    public override void GetPluginSelfUpdater(out IPluginSelfUpdate selfUpdate) =>
-        selfUpdate = new PgrPluginSelfUpdate(_settingsStore);
+    public override void GetPluginSelfUpdater(out IPluginSelfUpdate selfUpdate)
+    {
+        ObjectDisposedException.ThrowIf(System.Threading.Volatile.Read(ref _disposed) != 0, this);
+        selfUpdate = _selfUpdaterInstance ??= new PgrPluginSelfUpdate(_settingsStore);
+    }
+
+    public override void Dispose()
+    {
+        if (System.Threading.Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
+        _selfUpdaterInstance?.Free();
+        _selfUpdaterInstance = null;
+
+        foreach (PluginPresetConfigBase preset in _presets)
+        {
+            preset.Free();
+        }
+
+        base.Dispose();
+        GC.SuppressFinalize(this);
+    }
 
     private static unsafe DateTime* AllocateCreationDate()
     {

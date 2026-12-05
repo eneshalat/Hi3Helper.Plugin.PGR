@@ -23,17 +23,54 @@ internal partial class PgrPluginSelfUpdate : PluginSelfUpdateBase, IDisposable
     ];
 
     private readonly PgrPluginSettingsStore _settingsStore;
-    private readonly HttpClient _updateHttpClient;
+    private readonly bool _ownsHttpClient;
+    private HttpClient? _updateHttpClient;
+    private int _disposed;
 
     public PgrPluginSelfUpdate(PgrPluginSettingsStore? settingsStore = null, HttpClient? httpClientOverride = null)
     {
         _settingsStore = settingsStore ?? new PgrPluginSettingsStore();
-        _updateHttpClient = httpClientOverride ?? CreateDefaultUpdateHttpClient();
+        if (httpClientOverride is not null)
+        {
+            _updateHttpClient = httpClientOverride;
+            _ownsHttpClient = false;
+        }
+        else
+        {
+            _updateHttpClient = CreateDefaultUpdateHttpClient();
+            _ownsHttpClient = true;
+        }
     }
 
     protected override ReadOnlySpan<string> BaseCdnUrlSpan => BuildCdnUrls();
 
-    protected override HttpClient UpdateHttpClient => _updateHttpClient;
+    protected override HttpClient UpdateHttpClient
+    {
+        get
+        {
+            HttpClient? client = _updateHttpClient;
+            ObjectDisposedException.ThrowIf(_disposed != 0 || client is null, this);
+            return client;
+        }
+    }
+
+    public new void Dispose()
+    {
+        if (System.Threading.Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
+        if (_ownsHttpClient)
+        {
+            _updateHttpClient?.Dispose();
+        }
+
+        _updateHttpClient = null;
+        GC.SuppressFinalize(this);
+    }
+
+    public override void Free() => Dispose();
 
     private string[] BuildCdnUrls()
     {

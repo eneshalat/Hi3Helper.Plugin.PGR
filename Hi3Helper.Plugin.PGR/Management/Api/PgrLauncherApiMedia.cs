@@ -18,6 +18,7 @@ internal partial class PgrLauncherApiMedia : LauncherApiMediaBase, IDisposable
 
     private HttpClient? _httpClient;
     private bool _isInitialized;
+    private bool _disposed;
     private LauncherBackgroundFlag _backgroundFlag = LauncherBackgroundFlag.None;
     private LauncherBackgroundFlag _logoFlag = LauncherBackgroundFlag.None;
     private PluginDisposableMemory<LauncherPathEntry> _backgroundEntries = PluginDisposableMemory<LauncherPathEntry>.Empty;
@@ -49,7 +50,7 @@ internal partial class PgrLauncherApiMedia : LauncherApiMediaBase, IDisposable
     {
         get
         {
-            ObjectDisposedException.ThrowIf(_httpClient is null, this);
+            ObjectDisposedException.ThrowIf(_disposed || _httpClient is null, this);
             return _httpClient;
         }
         set => _httpClient = value;
@@ -106,6 +107,12 @@ internal partial class PgrLauncherApiMedia : LauncherApiMediaBase, IDisposable
     {
         using (ThisInstanceLock.EnterScope())
         {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
             ResetStateUnlocked();
 
             if (_ownsHttpClient)
@@ -123,6 +130,7 @@ internal partial class PgrLauncherApiMedia : LauncherApiMediaBase, IDisposable
     {
         using (ThisInstanceLock.EnterScope())
         {
+            ObjectDisposedException.ThrowIf(_disposed, this);
             if (_isInitialized)
             {
                 return 0;
@@ -130,6 +138,11 @@ internal partial class PgrLauncherApiMedia : LauncherApiMediaBase, IDisposable
         }
 
         KuroLauncherIndexResponse? launcherIndex = await _apiClient.FetchLauncherIndexAsync(token).ConfigureAwait(false);
+        using (ThisInstanceLock.EnterScope())
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+        }
+
         string? backgroundCode = launcherIndex?.FunctionCode?.Background;
 
         KuroBackgroundResponse? background = !string.IsNullOrWhiteSpace(backgroundCode)
@@ -166,11 +179,22 @@ internal partial class PgrLauncherApiMedia : LauncherApiMediaBase, IDisposable
             }
         }
 
-        PluginDisposableMemory<LauncherPathEntry> nextBgEntries = AllocateSinglePathEntry(nextBgUrl);
-        PluginDisposableMemory<LauncherPathEntry> nextLogoEntries = AllocateSinglePathEntry(nextLogoUrl);
-
         using (ThisInstanceLock.EnterScope())
         {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+
+            PluginDisposableMemory<LauncherPathEntry> nextBgEntries = AllocateSinglePathEntry(nextBgUrl);
+            PluginDisposableMemory<LauncherPathEntry> nextLogoEntries;
+            try
+            {
+                nextLogoEntries = AllocateSinglePathEntry(nextLogoUrl);
+            }
+            catch
+            {
+                FreeDisposableMemory(ref nextBgEntries);
+                throw;
+            }
+
             FreeDisposableMemory(ref _backgroundEntries);
             FreeDisposableMemory(ref _logoEntries);
 

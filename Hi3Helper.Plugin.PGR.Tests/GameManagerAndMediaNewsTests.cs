@@ -624,4 +624,112 @@ public sealed class GameManagerAndMediaNewsTests : IDisposable
             news.Free();
         }
     }
+
+    [Fact]
+    public async Task InitAsync_DisposedBeforeOrDuringAwait_ThrowsObjectDisposedAndLeaksNoState()
+    {
+        var store = new PgrPluginSettingsStore(_settingsDir);
+        PgrRegionDefinition region = CreateMockRegion("https://delayed.example.invalid");
+
+        // 1. Disposed before InitAsync
+        using (var http = CreateNoAutoDecompressHttpClient())
+        {
+            var gmBefore = new PgrGameManager(region, store, http);
+            gmBefore.Dispose();
+            await Assert.ThrowsAsync<ObjectDisposedException>(() => gmBefore.InitializeAsync(CancellationToken.None));
+
+            var mediaBefore = new PgrLauncherApiMedia(region, store, http);
+            mediaBefore.Dispose();
+            await Assert.ThrowsAsync<ObjectDisposedException>(() => mediaBefore.InitializeAsync(CancellationToken.None));
+
+            var newsBefore = new PgrLauncherApiNews(region, store, http);
+            newsBefore.Dispose();
+            await Assert.ThrowsAsync<ObjectDisposedException>(() => newsBefore.InitializeAsync(CancellationToken.None));
+        }
+
+        // 2. Disposed mid-await during InitAsync
+        var gmGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var gmReached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var gmHandler = new GateHttpMessageHandler(async (req, _) =>
+        {
+            gmReached.TrySetResult();
+            await gmGate.Task.ConfigureAwait(false);
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(Index490With491ResourcesJson, Encoding.UTF8, "application/json")
+            };
+        });
+        using var gmHttp = new HttpClient(gmHandler);
+        var gm = new PgrGameManager(region, store, gmHttp);
+        Task<int> gmTask = gm.InitializeAsync(CancellationToken.None);
+        await gmReached.Task;
+        gm.Dispose();
+        gmGate.SetResult();
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => gmTask);
+        Assert.Null(gm.CachedIndex);
+
+        var mediaGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var mediaReached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var mediaHandler = new GateHttpMessageHandler(async (req, _) =>
+        {
+            if (req.RequestUri!.AbsolutePath.EndsWith("/index.json", StringComparison.Ordinal))
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"functionCode":{"background":"bg1"}}""", Encoding.UTF8, "application/json")
+                };
+            }
+
+            mediaReached.TrySetResult();
+            await mediaGate.Task.ConfigureAwait(false);
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("""{"backgroundFile":"https://cdn.example.com/bg.png","backgroundFileType":1,"slogan":"https://cdn.example.com/logo.png"}""", Encoding.UTF8, "application/json")
+            };
+        });
+        using var mediaHttp = new HttpClient(mediaHandler);
+        var media = new PgrLauncherApiMedia(region, store, mediaHttp);
+        Task<int> mediaTask = media.InitializeAsync(CancellationToken.None);
+        await mediaReached.Task;
+        media.Dispose();
+        mediaGate.SetResult();
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => mediaTask);
+        media.GetBackgroundEntries(out nint bgHandle, out int bgCount, out _, out bool bgAllocated);
+        Assert.False(bgAllocated);
+        Assert.Equal(nint.Zero, bgHandle);
+        Assert.Equal(0, bgCount);
+
+        var newsGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var newsReached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var newsHandler = new GateHttpMessageHandler(async (req, _) =>
+        {
+            newsReached.TrySetResult();
+            await newsGate.Task.ConfigureAwait(false);
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("""{"slideshow":[{"url":"https://cdn.example.com/s.png","jumpUrl":"https://example.com","carouselNotes":"B"}]}""", Encoding.UTF8, "application/json")
+            };
+        });
+        using var newsHttp = new HttpClient(newsHandler);
+        var news = new PgrLauncherApiNews(region, store, newsHttp);
+        Task<int> newsTask = news.InitializeAsync(CancellationToken.None);
+        await newsReached.Task;
+        news.Dispose();
+        newsGate.SetResult();
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => newsTask);
+        news.GetCarouselEntries(out nint carHandle, out int carCount, out _, out bool carAllocated);
+        news.GetSocialMediaEntries(out nint socHandle, out int socCount, out _, out bool socAllocated);
+        Assert.False(carAllocated);
+        Assert.Equal(nint.Zero, carHandle);
+        Assert.Equal(0, carCount);
+        Assert.False(socAllocated);
+        Assert.Equal(nint.Zero, socHandle);
+        Assert.Equal(0, socCount);
+    }
+
+    private sealed class GateHttpMessageHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> responder) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
+            responder(request, cancellationToken);
+    }
 }

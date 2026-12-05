@@ -115,6 +115,9 @@ public sealed class SettingsAndExportsTests : IDisposable
         plugin.GetPluginAppIconUrl(out string iconUrl);
         plugin.GetPresetConfigCount(out int presetCount);
         plugin.GetPluginSelfUpdater(out IPluginSelfUpdate selfUpdater);
+        plugin.GetPluginSelfUpdater(out IPluginSelfUpdate selfUpdaterAgain);
+
+        Assert.Same(selfUpdater, selfUpdaterAgain);
 
         Assert.Equal("Punishing: Gray Raven Plugin", name);
         Assert.Equal("A plugin for Punishing: Gray Raven in Collapse Launcher", description);
@@ -161,7 +164,7 @@ public sealed class SettingsAndExportsTests : IDisposable
     }
 
     [Fact]
-    public void PgrPluginSelfUpdate_IncludesFiveCollapseMirrors_AndPrependsSettingsOverride()
+    public async Task PgrPluginSelfUpdate_IncludesFiveCollapseMirrors_AndPrependsSettingsOverride()
     {
         var store = new PgrPluginSettingsStore(_settingsDir);
         using var defaultUpdater = new TestableSelfUpdate(store);
@@ -185,6 +188,18 @@ public sealed class SettingsAndExportsTests : IDisposable
         Assert.Equal(6, overriddenUrls.Length);
         Assert.Equal("https://127.0.0.1:9999/custom-pgr-update/", overriddenUrls[0]);
         Assert.Equal("https://r2.bagelnl.my.id/cl-cdn/inhouse-plugin/pgr/", overriddenUrls[1]);
+
+        using HttpClient callerHttp = CreateNoAutoDecompressHttpClient();
+        using (var nonOwningUpdater = new PgrPluginSelfUpdate(store, callerHttp))
+        {
+            nonOwningUpdater.Free();
+        }
+
+        // Caller-supplied HttpClient must NOT have been disposed by PgrPluginSelfUpdate.
+        using var probeReq = new HttpRequestMessage(HttpMethod.Get, "https://example.invalid");
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => callerHttp.SendAsync(probeReq, cts.Token));
     }
 
     [Fact]
@@ -465,6 +480,16 @@ public sealed class SettingsAndExportsTests : IDisposable
                 Assert.Equal(0, hr);
                 Assert.True(delegatePtr != null, $"Expected non-null export pointer for '{exportName}'.");
             }
+        }
+
+        fixed (char* versionNamePtr = "GetPluginVersion")
+        {
+            void* versionDelegate = null;
+            Assert.Equal(0, tryGetExport(versionNamePtr, &versionDelegate));
+            var getPluginVersion = (delegate* unmanaged[Cdecl]<GameVersion*>)versionDelegate;
+            GameVersion* versionPtr = getPluginVersion();
+            Assert.True(versionPtr != null);
+            Assert.Equal(new GameVersion(0, 1, 0, 0), *versionPtr);
         }
     }
 }

@@ -140,7 +140,7 @@ internal sealed class KuroApiClient
             {
                 tokenFailure = (url, 200, ex);
             }
-            catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
+            catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException)
             {
                 networkFailure = ex;
             }
@@ -258,7 +258,7 @@ internal sealed class KuroApiClient
             {
                 throw;
             }
-            catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException or InvalidDataException)
+            catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException or JsonException or InvalidDataException)
             {
                 lastException = ex;
             }
@@ -361,13 +361,52 @@ internal sealed class KuroApiClient
             throw new ArgumentException($"Invalid CDN root URI: '{cdnRoot}'.", nameof(cdnRoot));
         }
 
-        string normalizedRelative = relativePath.Trim().Replace('\\', '/').TrimStart('/');
+        string trimmedRelative = relativePath.Trim();
+        if (trimmedRelative.IndexOf('\0') >= 0)
+        {
+            throw new InvalidDataException($"CDN relative path contains a NUL byte: '{relativePath}'.");
+        }
+
+        string normalizedSlashes = trimmedRelative.Replace('\\', '/');
+        if (normalizedSlashes.StartsWith("//", StringComparison.Ordinal) ||
+            normalizedSlashes.Contains("://", StringComparison.Ordinal) ||
+            Uri.TryCreate(normalizedSlashes, UriKind.Absolute, out _))
+        {
+            throw new InvalidDataException($"CDN relative path must not contain a scheme or host override: '{relativePath}'.");
+        }
+
+        string normalizedRelative = normalizedSlashes.TrimStart('/');
         if (normalizedRelative.Length == 0)
         {
             throw new ArgumentException("Relative path cannot be empty.", nameof(relativePath));
         }
 
-        return new Uri(rootUri, normalizedRelative);
+        if (!Uri.TryCreate(normalizedRelative, UriKind.Relative, out _))
+        {
+            throw new InvalidDataException($"Invalid CDN relative URI: '{relativePath}'.");
+        }
+
+        string pathPart = normalizedRelative.Split(['?', '#'], 2)[0];
+        foreach (string segment in pathPart.Split('/', StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (segment is "." or ".." ||
+                Uri.UnescapeDataString(segment) is "." or "..")
+            {
+                throw new InvalidDataException($"CDN relative path contains directory traversal segment: '{relativePath}'.");
+            }
+        }
+
+        var resultUri = new Uri(rootUri, normalizedRelative);
+        if (!resultUri.IsAbsoluteUri ||
+            !string.Equals(resultUri.Scheme, rootUri.Scheme, StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(resultUri.Host, rootUri.Host, StringComparison.OrdinalIgnoreCase) ||
+            resultUri.Port != rootUri.Port ||
+            !resultUri.AbsolutePath.StartsWith(rootUri.AbsolutePath, StringComparison.Ordinal))
+        {
+            throw new InvalidDataException($"CDN relative path '{relativePath}' escaped root '{cdnRoot}'.");
+        }
+
+        return resultUri;
     }
 
     private async Task<T?> FetchOptionalDiscoveryJsonAsync<T>(
@@ -418,7 +457,7 @@ internal sealed class KuroApiClient
             {
                 throw;
             }
-            catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException or InvalidDataException)
+            catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException or JsonException or InvalidDataException)
             {
                 TryLogWarning(ex, "Optional discovery endpoint request failed for '{0}'.", url);
             }

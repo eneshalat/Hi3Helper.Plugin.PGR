@@ -21,6 +21,7 @@ internal partial class PgrLauncherApiNews : LauncherApiNewsBase, IDisposable
 
     private HttpClient? _httpClient;
     private bool _isInitialized;
+    private bool _disposed;
     private PluginDisposableMemory<LauncherNewsEntry> _newsEntries = PluginDisposableMemory<LauncherNewsEntry>.Empty;
     private PluginDisposableMemory<LauncherCarouselEntry> _carouselEntries = PluginDisposableMemory<LauncherCarouselEntry>.Empty;
     private PluginDisposableMemory<LauncherSocialMediaEntry> _socialMediaEntries = PluginDisposableMemory<LauncherSocialMediaEntry>.Empty;
@@ -51,7 +52,7 @@ internal partial class PgrLauncherApiNews : LauncherApiNewsBase, IDisposable
     {
         get
         {
-            ObjectDisposedException.ThrowIf(_httpClient is null, this);
+            ObjectDisposedException.ThrowIf(_disposed || _httpClient is null, this);
             return _httpClient;
         }
         set => _httpClient = value;
@@ -97,6 +98,12 @@ internal partial class PgrLauncherApiNews : LauncherApiNewsBase, IDisposable
     {
         using (ThisInstanceLock.EnterScope())
         {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
             ResetStateUnlocked();
 
             if (_ownsHttpClient)
@@ -114,6 +121,7 @@ internal partial class PgrLauncherApiNews : LauncherApiNewsBase, IDisposable
     {
         using (ThisInstanceLock.EnterScope())
         {
+            ObjectDisposedException.ThrowIf(_disposed, this);
             if (_isInitialized)
             {
                 return 0;
@@ -122,33 +130,35 @@ internal partial class PgrLauncherApiNews : LauncherApiNewsBase, IDisposable
 
         KuroInformationResponse? info = await _apiClient.FetchInformationAsync(token).ConfigureAwait(false);
 
-        PluginDisposableMemory<LauncherNewsEntry> nextNews = AllocateNewsEntries(info?.Guidance);
-        PluginDisposableMemory<LauncherCarouselEntry> nextCarousel;
-        PluginDisposableMemory<LauncherSocialMediaEntry> nextSocial;
-
-        try
-        {
-            nextCarousel = AllocateCarouselEntries(info?.Slideshow);
-        }
-        catch
-        {
-            PgrLauncherApiMedia.FreeDisposableMemory(ref nextNews);
-            throw;
-        }
-
-        try
-        {
-            nextSocial = AllocateSocialMediaEntries(_region.SocialLinks);
-        }
-        catch
-        {
-            PgrLauncherApiMedia.FreeDisposableMemory(ref nextNews);
-            PgrLauncherApiMedia.FreeDisposableMemory(ref nextCarousel);
-            throw;
-        }
-
         using (ThisInstanceLock.EnterScope())
         {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+
+            PluginDisposableMemory<LauncherNewsEntry> nextNews = AllocateNewsEntries(info?.Guidance);
+            PluginDisposableMemory<LauncherCarouselEntry> nextCarousel;
+            PluginDisposableMemory<LauncherSocialMediaEntry> nextSocial;
+
+            try
+            {
+                nextCarousel = AllocateCarouselEntries(info?.Slideshow);
+            }
+            catch
+            {
+                PgrLauncherApiMedia.FreeDisposableMemory(ref nextNews);
+                throw;
+            }
+
+            try
+            {
+                nextSocial = AllocateSocialMediaEntries(_region.SocialLinks);
+            }
+            catch
+            {
+                PgrLauncherApiMedia.FreeDisposableMemory(ref nextNews);
+                PgrLauncherApiMedia.FreeDisposableMemory(ref nextCarousel);
+                throw;
+            }
+
             FreeAllEntriesUnlocked();
 
             _newsEntries = nextNews;

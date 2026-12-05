@@ -36,6 +36,7 @@ internal partial class PgrGameManager : GameManagerBase, IDisposable
 
     private readonly bool _ownsHttpClient;
     private HttpClient? _httpClient;
+    private bool _disposed;
 
     internal PgrRegionDefinition Region { get; }
 
@@ -77,7 +78,7 @@ internal partial class PgrGameManager : GameManagerBase, IDisposable
     {
         get
         {
-            ObjectDisposedException.ThrowIf(_httpClient is null, this);
+            ObjectDisposedException.ThrowIf(_disposed || _httpClient is null, this);
             return _httpClient;
         }
         set => _httpClient = value;
@@ -245,6 +246,12 @@ internal partial class PgrGameManager : GameManagerBase, IDisposable
     {
         using (ThisInstanceLock.EnterScope())
         {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
             if (_ownsHttpClient)
             {
                 _httpClient?.Dispose();
@@ -259,15 +266,20 @@ internal partial class PgrGameManager : GameManagerBase, IDisposable
 
     protected override async Task<int> InitAsync(CancellationToken token)
     {
-        if (CachedIndex is not null)
+        using (ThisInstanceLock.EnterScope())
         {
-            return 0;
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (CachedIndex is not null)
+            {
+                return 0;
+            }
         }
 
         KuroIndexResponse index = await ApiClient.FetchGameIndexAsync(token).ConfigureAwait(false);
 
         using (ThisInstanceLock.EnterScope())
         {
+            ObjectDisposedException.ThrowIf(_disposed, this);
             CachedIndex = index;
 
             string[] cdnRoots = KuroApiClient.OrderCdnRoots(index.Default?.CdnList);

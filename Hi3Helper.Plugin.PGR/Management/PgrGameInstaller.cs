@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Net.Http;
 using System.Runtime.InteropServices.Marshalling;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using Hi3Helper.Plugin.Core;
@@ -161,6 +162,33 @@ internal partial class PgrGameInstaller : GameInstallerBase, IDisposable
         if (gameInstallerKind is not (GameInstallerKind.Install or GameInstallerKind.Update))
         {
             return 0L;
+        }
+
+        if (gameInstallerKind == GameInstallerKind.Update)
+        {
+            _gameManager.GetCurrentGameVersion(out GameVersion currentVersion);
+            KuroGameConfigRef? patchConfig = currentVersion != GameVersion.Empty
+                ? _gameManager.FindPatchConfigForVersion(currentVersion, preload: false)
+                : null;
+
+            if (patchConfig is not null && patchConfig.Size > 0)
+            {
+                long patchExpectedSize = (long)Math.Min(patchConfig.Size, (ulong)long.MaxValue);
+                if (!string.IsNullOrWhiteSpace(patchConfig.IndexFile))
+                {
+                    long? patchDownloaded = await TryGetPatchDownloadedSizeAsync(
+                        installDir,
+                        patchConfig.IndexFile,
+                        patchExpectedSize,
+                        token).ConfigureAwait(false);
+                    if (patchDownloaded.HasValue)
+                    {
+                        return Math.Min(patchDownloaded.Value, patchExpectedSize);
+                    }
+                }
+
+                return 0L;
+            }
         }
 
         (_, _, List<ValidatedResourceItem> items) = await LoadAndValidateChannelResourcesAsync(
@@ -678,6 +706,150 @@ internal partial class PgrGameInstaller : GameInstallerBase, IDisposable
             TotalStateToComplete = totalStates
         };
         progressDelegate(in progress);
+    }
+
+    private async Task<long?> TryGetPatchDownloadedSizeAsync(
+        string installDir,
+        string patchIndexRelativePath,
+        long patchExpectedTotalSize,
+        CancellationToken token)
+    {
+        KuroChannelConfig? channel = _gameManager.CachedIndex?.Default;
+        if (channel is null)
+        {
+            return null;
+        }
+
+        IReadOnlyList<string> cdnRoots = ResolveChannelCdnRoots(channel);
+        KuroPatchIndex patchIndex;
+        try
+        {
+            patchIndex = await _gameManager.ApiClient.FetchFromCdnJsonAsync(
+                cdnRoots,
+                patchIndexRelativePath,
+                PgrJsonContext.Default.KuroPatchIndex,
+                token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is HttpRequestException or JsonException or InvalidDataException)
+        {
+            return null;
+        }
+
+        if (patchIndex.Resource is null || patchIndex.Resource.Length == 0)
+        {
+            return 0L;
+        }
+
+        string? targetVersionDir = ResolveChannelVersionDirectory(channel, _gameManager.CanonicalTargetVersionString);
+        string? preloadDir = targetVersionDir is not null &&
+                             SafePathValidator.TryResolveSafePath(Path.Combine(installDir, PreloadDirectoryName), targetVersionDir, out string resolvedPreload)
+            ? resolvedPreload
+            : null;
+        string patchTempDir = Path.Combine(installDir, PatchTempDirectoryName);
+        string patchDownloadDir = Path.Combine(patchTempDir, "downloads");
+
+        var groupDiffKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (patchIndex.GroupInfos is not null)
+        {
+            foreach (KuroPatchGroupInfo? group in patchIndex.GroupInfos)
+            {
+                if (group is not null && !string.IsNullOrWhiteSpace(group.Dest) &&
+                    SafePathValidator.TryResolveSafePath(patchDownloadDir, group.Dest, out _))
+                {
+                    groupDiffKeys.Add(SafePathValidator.NormalizeRelativeKey(group.Dest));
+                }
+            }
+        }
+
+        long total = 0;
+        int directIndex = 0;
+
+        foreach (KuroResourceEntry? entry in patchIndex.Resource)
+        {
+            token.ThrowIfCancellationRequested();
+
+            if (entry is null || string.IsNullOrWhiteSpace(entry.Dest))
+            {
+                continue;
+            }
+
+            long expectedSize = (long)Math.Min(entry.Size, (ulong)long.MaxValue);
+            if (expectedSize <= 0)
+            {
+                continue;
+            }
+
+            if (!SafePathValidator.TryResolveSafePath(installDir, entry.Dest, out string installDestPath))
+            {
+                continue;
+            }
+
+            string normalizedKey = SafePathValidator.NormalizeRelativeKey(entry.Dest);
+            bool isArchiveOrDiff = IsKrZipPath(normalizedKey) ||
+                                   groupDiffKeys.Contains(normalizedKey) ||
+                                   IsDiffArchivePath(normalizedKey);
+
+            long matchedBytes = 0;
+
+            if (!string.IsNullOrWhiteSpace(preloadDir) &&
+                SafePathValidator.TryResolveSafePath(preloadDir, normalizedKey, out string preloadedPath))
+            {
+                matchedBytes = Math.Max(matchedBytes, GetDownloadedOrPartialFileBytes(preloadedPath, expectedSize));
+            }
+
+            if (isArchiveOrDiff)
+            {
+                if (SafePathValidator.TryResolveSafePath(patchDownloadDir, normalizedKey, out string dlPath))
+                {
+                    matchedBytes = Math.Max(matchedBytes, GetDownloadedOrPartialFileBytes(dlPath, expectedSize));
+                }
+            }
+            else
+            {
+                if (!string.IsNullOrWhiteSpace(entry.Md5) &&
+                    await IsExistingFileValidAsync(normalizedKey, installDestPath, expectedSize, entry.Md5, token).ConfigureAwait(false))
+                {
+                    matchedBytes = expectedSize;
+                }
+                else
+                {
+                    string directTmpRoot = Path.Combine(patchTempDir, $"direct_{directIndex}");
+                    if (SafePathValidator.TryResolveSafePath(directTmpRoot, normalizedKey, out string stagedDirectPath))
+                    {
+                        matchedBytes = Math.Max(matchedBytes, GetDownloadedOrPartialFileBytes(stagedDirectPath, expectedSize));
+                    }
+                }
+
+                directIndex++;
+            }
+
+            total += matchedBytes;
+        }
+
+        return Math.Min(total, patchExpectedTotalSize);
+    }
+
+    private static long GetDownloadedOrPartialFileBytes(string filePath, long expectedSize)
+    {
+        if (expectedSize <= 0)
+        {
+            return 0L;
+        }
+
+        if (File.Exists(filePath))
+        {
+            long length = new FileInfo(filePath).Length;
+            if (length == expectedSize)
+            {
+                return expectedSize;
+            }
+        }
+
+        return GetValidPartialDownloadLength(filePath, expectedSize);
     }
 
     private static long GetValidPartialDownloadLength(string destinationPath, long expectedSize)

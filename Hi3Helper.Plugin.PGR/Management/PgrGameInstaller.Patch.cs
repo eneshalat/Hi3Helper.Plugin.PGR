@@ -174,14 +174,6 @@ internal partial class PgrGameInstaller
                 int idx = completedBackups.Count - 1;
                 completedBackups[idx] = (op.DestinationPath, hadOriginal ? backupPath : string.Empty, true);
             }
-
-            foreach ((_, string backupPath, _) in completedBackups)
-            {
-                if (!string.IsNullOrEmpty(backupPath))
-                {
-                    DeleteFileIfExists(backupPath);
-                }
-            }
         }
         catch
         {
@@ -207,6 +199,24 @@ internal partial class PgrGameInstaller
             }
 
             throw;
+        }
+
+        // Best-effort cleanup after commit so a locked .pgrbak never triggers rollback of committed destination files.
+        foreach ((_, string backupPath, _) in completedBackups)
+        {
+            if (string.IsNullOrEmpty(backupPath))
+            {
+                continue;
+            }
+
+            try
+            {
+                DeleteFileIfExists(backupPath);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                TryLogWarning(ex, "Failed to delete patch backup file '{0}' after commit.", backupPath);
+            }
         }
     }
 
@@ -272,6 +282,7 @@ internal partial class PgrGameInstaller
                 resourceByKey.TryGetValue(group.DiffRelativeKey, out ValidatedPatchResource? diffResource);
 
                 bool groupSucceeded = false;
+                bool isGroupSecurityFailure = false;
                 try
                 {
                     groupSucceeded = await TryApplyGroupPatchAsync(
@@ -286,9 +297,14 @@ internal partial class PgrGameInstaller
                         diffResource,
                         throttleContext,
                         delta => ReportPatchDelta(delta),
+                        () => isGroupSecurityFailure = true,
                         token).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) when (token.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (InvalidDataException) when (isGroupSecurityFailure)
                 {
                     throw;
                 }
@@ -488,6 +504,7 @@ internal partial class PgrGameInstaller
         ValidatedPatchResource? diffResource,
         nint throttleContext,
         Action<long> onBytesDelta,
+        Action markSecurityFailure,
         CancellationToken token)
     {
         long diffExpectedSize = diffResource is not null
@@ -561,11 +578,11 @@ internal partial class PgrGameInstaller
             sourceTotalBytes += new FileInfo(src.FullPath).Length;
         }
 
-        long expectedOldSize;
+        DiffOldSizeInfo oldSizeInfo;
         bool isDirectoryDiff;
         try
         {
-            expectedOldSize = HPatchZNative.GetExpectedOldSize(stagedDiffPath);
+            oldSizeInfo = HPatchZNative.GetExpectedOldSizeInfo(stagedDiffPath);
             isDirectoryDiff = HPatchZNative.IsDirectoryDiff(stagedDiffPath);
         }
         catch (Exception ex) when (ex is IOException or InvalidDataException or InvalidOperationException or NotSupportedException or EndOfStreamException)
@@ -574,14 +591,16 @@ internal partial class PgrGameInstaller
             return false;
         }
 
-        if (group.SrcFiles.Count > 0 && expectedOldSize >= 0 && sourceTotalBytes != expectedOldSize)
+        if (group.SrcFiles.Count > 0 &&
+            oldSizeInfo.DiffOldSize >= 0 &&
+            sourceTotalBytes != oldSizeInfo.DiffOldSize &&
+            (oldSizeInfo.SameFilePairSize <= 0 || sourceTotalBytes != oldSizeInfo.TotalOldSize))
         {
             return false;
         }
 
         string groupTempRoot = Path.Combine(patchTempDir, $"group_{groupIndex}");
         string stagedOutputDir = Path.Combine(groupTempRoot, "out");
-        Directory.CreateDirectory(stagedOutputDir);
 
         if (!isDirectoryDiff)
         {
@@ -590,6 +609,7 @@ internal partial class PgrGameInstaller
                 return false;
             }
 
+            Directory.CreateDirectory(stagedOutputDir);
             ValidatedPatchFileRef src = group.SrcFiles[0];
             ValidatedPatchFileRef dst = group.DstFiles[0];
             string stagedOutFile = SafePathValidator.ResolveSafePath(stagedOutputDir, dst.RelativeKey);
@@ -598,32 +618,12 @@ internal partial class PgrGameInstaller
         }
         else
         {
-            string sourceDirForPatch;
-            if (group.SrcFiles.Count > 0)
-            {
-                string stagedSourceDir = Path.Combine(groupTempRoot, "src");
-                Directory.CreateDirectory(stagedSourceDir);
-
-                foreach (ValidatedPatchFileRef src in group.SrcFiles)
-                {
-                    token.ThrowIfCancellationRequested();
-                    string stagedSrcFile = SafePathValidator.ResolveSafePath(stagedSourceDir, src.RelativeKey);
-                    Directory.CreateDirectory(Path.GetDirectoryName(stagedSrcFile)!);
-                    File.Copy(src.FullPath, stagedSrcFile, overwrite: true);
-                }
-
-                sourceDirForPatch = stagedSourceDir;
-            }
-            else
-            {
-                sourceDirForPatch = installDir;
-            }
-
             HPatchZNative.ApplyDirPatch(
-                sourceDirForPatch,
+                installDir,
                 stagedDiffPath,
                 stagedOutputDir,
                 writeBytesDelegate: null,
+                onPathSecurityViolation: markSecurityFailure,
                 token: token);
         }
 
@@ -867,7 +867,7 @@ internal partial class PgrGameInstaller
             token).ConfigureAwait(false);
     }
 
-    private async Task DownloadUnlistedFileAsync(
+    internal async Task DownloadUnlistedFileAsync(
         IReadOnlyList<string> cdnRoots,
         string relativeUrl,
         string destinationPath,
@@ -891,22 +891,10 @@ internal partial class PgrGameInstaller
         {
             token.ThrowIfCancellationRequested();
             Uri targetUri = KuroApiClient.BuildCdnUri(cdnRoot, relativeUrl);
+            long bytesReportedThisAttempt = 0;
 
             try
             {
-                using HttpResponseMessage response = await client
-                    .GetAsync(targetUri, HttpCompletionOption.ResponseHeadersRead, token)
-                    .ConfigureAwait(false);
-
-                if (!response.IsSuccessStatusCode)
-                {
-                    lastException = new HttpRequestException(
-                        $"Download failed with HTTP {(int)response.StatusCode} for '{targetUri}'.",
-                        null,
-                        response.StatusCode);
-                    continue;
-                }
-
                 await using (var targetStream = new FileStream(tempPartPath, FileMode.Create, FileAccess.Write, FileShare.None, 4096, useAsync: true))
                 {
                     var options = new RetryableCopyToStreamTaskOptions
@@ -922,20 +910,39 @@ internal partial class PgrGameInstaller
                     using RetryableCopyToStreamTask copyTask = RetryableCopyToStreamTask.CreateTask(
                         async (_, attemptToken) =>
                         {
+                            if (bytesReportedThisAttempt > 0)
+                            {
+                                onBytesDelta?.Invoke(-bytesReportedThisAttempt);
+                                bytesReportedThisAttempt = 0;
+                            }
+
                             targetStream.SetLength(0);
                             targetStream.Position = 0;
-                            HttpResponseMessage retryResp = await client
+                            HttpResponseMessage response = await client
                                 .GetAsync(targetUri, HttpCompletionOption.ResponseHeadersRead, attemptToken)
                                 .ConfigureAwait(false);
-                            retryResp.EnsureSuccessStatusCode();
-                            Stream contentStream = await retryResp.Content.ReadAsStreamAsync(attemptToken).ConfigureAwait(false);
-                            return new ResponseOwnedStream(retryResp, contentStream);
+                            if (!response.IsSuccessStatusCode)
+                            {
+                                System.Net.HttpStatusCode statusCode = response.StatusCode;
+                                response.Dispose();
+                                throw new HttpRequestException(
+                                    $"Download failed with HTTP {(int)statusCode} for '{targetUri}'.",
+                                    null,
+                                    statusCode);
+                            }
+
+                            Stream contentStream = await response.Content.ReadAsStreamAsync(attemptToken).ConfigureAwait(false);
+                            return new ResponseOwnedStream(response, contentStream);
                         },
                         targetStream,
                         options);
 
                     await copyTask.StartTaskAsync(
-                        read => onBytesDelta?.Invoke(read),
+                        read =>
+                        {
+                            bytesReportedThisAttempt += read;
+                            onBytesDelta?.Invoke(read);
+                        },
                         token).ConfigureAwait(false);
 
                     await targetStream.FlushAsync(token).ConfigureAwait(false);
@@ -948,8 +955,13 @@ internal partial class PgrGameInstaller
             {
                 throw;
             }
-            catch (Exception ex) when (ex is HttpRequestException or IOException or TaskCanceledException)
+            catch (Exception ex) when (ex is HttpRequestException or IOException or OperationCanceledException)
             {
+                if (bytesReportedThisAttempt > 0)
+                {
+                    onBytesDelta?.Invoke(-bytesReportedThisAttempt);
+                }
+
                 lastException = ex;
                 DeleteFileIfExists(tempPartPath);
             }

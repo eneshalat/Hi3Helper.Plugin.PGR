@@ -10,6 +10,11 @@ using SharpHPatchZ.Header.Metadata;
 
 namespace Hi3Helper.Plugin.PGR.Utils;
 
+internal readonly record struct DiffOldSizeInfo(long DiffOldSize, long SameFilePairSize)
+{
+    public long TotalOldSize => DiffOldSize + SameFilePairSize;
+}
+
 internal static unsafe class HPatchZNative
 {
     private static readonly string[] SourceMismatchMarkers =
@@ -26,7 +31,10 @@ internal static unsafe class HPatchZNative
         "hash"
     ];
 
-    public static long GetExpectedOldSize(string diffFilePath)
+    public static long GetExpectedOldSize(string diffFilePath) =>
+        GetExpectedOldSizeInfo(diffFilePath).DiffOldSize;
+
+    public static DiffOldSizeInfo GetExpectedOldSizeInfo(string diffFilePath)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(diffFilePath);
         if (!File.Exists(diffFilePath))
@@ -44,14 +52,16 @@ internal static unsafe class HPatchZNative
                 dirMeta.InputPathCountSizeInfoP is not null &&
                 dirMeta.SameFilePathCountSizeInfoP is not null)
             {
-                return dirMeta.InputPathCountSizeInfoP->Size + dirMeta.SameFilePathCountSizeInfoP->Size;
+                return new DiffOldSizeInfo(
+                    dirMeta.InputPathCountSizeInfoP->Size,
+                    dirMeta.SameFilePathCountSizeInfoP->Size);
             }
 
             if (HPatch.TryGetPatchMetadata(ref info, out PatchMetadata patchMeta) &&
                 patchMeta.IsInitialized &&
                 !patchMeta.IsDisposed)
             {
-                return patchMeta.DiffOldSize;
+                return new DiffOldSizeInfo(patchMeta.DiffOldSize, 0L);
             }
 
             throw new InvalidDataException($"Unable to read diff size metadata from '{diffFilePath}'.");
@@ -167,6 +177,15 @@ internal static unsafe class HPatchZNative
         string diffFilePath,
         string outputDir,
         Action<long>? writeBytesDelegate = null,
+        CancellationToken token = default) =>
+        ApplyDirPatch(sourceDir, diffFilePath, outputDir, writeBytesDelegate, onPathSecurityViolation: null, token);
+
+    public static void ApplyDirPatch(
+        string sourceDir,
+        string diffFilePath,
+        string outputDir,
+        Action<long>? writeBytesDelegate,
+        Action? onPathSecurityViolation,
         CancellationToken token = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(sourceDir);
@@ -184,16 +203,141 @@ internal static unsafe class HPatchZNative
             throw new FileNotFoundException($"Diff file does not exist: '{diffFilePath}'.", diffFilePath);
         }
 
-        Directory.CreateDirectory(outputDir);
-
         HDiffInfo info = CreateInstanceSafe(diffFilePath, new InitializeOptions { IsKuroGamesHDiff = true });
         try
         {
+            ValidateDirectoryPatchPaths(in info, diffFilePath, onPathSecurityViolation);
+            Directory.CreateDirectory(outputDir);
             ExecutePatchWithBoundedStreams(in info, diffFilePath, sourceDir, outputDir, writeBytesDelegate, token);
         }
         finally
         {
             info.Dispose();
+        }
+    }
+
+    public static void ValidateDirectoryPatchPaths(
+        in HDiffInfo info,
+        string diffFilePath,
+        Action? onPathSecurityViolation = null)
+    {
+        HDiffInfo mutableInfo = info;
+        if (mutableInfo.MagicType != HDiffMagic.HDiff19)
+        {
+            return;
+        }
+
+        if (!HPatch.TryGetDirectoryPatchMetadata(ref mutableInfo, out DirectoryPatchMetadata dirMeta) ||
+            !dirMeta.IsInitialized ||
+            dirMeta.IsDisposed)
+        {
+            throw new InvalidDataException($"Directory diff '{diffFilePath}' does not contain valid directory metadata.");
+        }
+
+        int expectedInputCount = dirMeta.InputPathCountSizeInfoP is not null ? dirMeta.InputPathCountSizeInfoP->Count : 0;
+        int expectedOutputCount = dirMeta.OutputPathCountSizeInfoP is not null ? dirMeta.OutputPathCountSizeInfoP->Count : 0;
+
+        int inputCount = ValidatePathArray(dirMeta.InputPathListP, expectedInputCount, "input", diffFilePath, onPathSecurityViolation);
+        int outputCount = ValidatePathArray(dirMeta.OutputPathListP, expectedOutputCount, "output", diffFilePath, onPathSecurityViolation);
+
+        if (dirMeta.SameFilePathCountSizeInfoP is not null && dirMeta.SameFilePathCountSizeInfoP->Count > 0)
+        {
+            int sameCount = dirMeta.SameFilePathCountSizeInfoP->Count;
+            if (dirMeta.SameFilePathIndexPairP is null)
+            {
+                onPathSecurityViolation?.Invoke();
+                throw new InvalidDataException(
+                    $"Directory diff '{diffFilePath}' declares {sameCount} SameFilePair entries with null index table.");
+            }
+
+            Span<Utf16UnmanagedString> inputSpan = dirMeta.InputPathListP is not null
+                ? HPatch.TryGetUnmanagedArraySpan(dirMeta.InputPathListP)
+                : Span<Utf16UnmanagedString>.Empty;
+            Span<Utf16UnmanagedString> outputSpan = dirMeta.OutputPathListP is not null
+                ? HPatch.TryGetUnmanagedArraySpan(dirMeta.OutputPathListP)
+                : Span<Utf16UnmanagedString>.Empty;
+
+            for (int i = 0; i < sameCount; i++)
+            {
+                FileIndexPair pair = dirMeta.SameFilePathIndexPairP[i];
+                if ((uint)pair.OldIndex >= (uint)inputCount || (uint)pair.NewIndex >= (uint)outputCount)
+                {
+                    onPathSecurityViolation?.Invoke();
+                    throw new InvalidDataException(
+                        $"Directory diff '{diffFilePath}' contains out-of-range SameFilePair indices ({pair.OldIndex}, {pair.NewIndex}).");
+                }
+
+                ValidateSingleEntry(inputSpan[pair.OldIndex].ToString(), "same-file input", diffFilePath, onPathSecurityViolation);
+                ValidateSingleEntry(outputSpan[pair.NewIndex].ToString(), "same-file output", diffFilePath, onPathSecurityViolation);
+            }
+        }
+    }
+
+    private static int ValidatePathArray(
+        UnmanagedArray<Utf16UnmanagedString>* pathListP,
+        int expectedCount,
+        string kind,
+        string diffFilePath,
+        Action? onPathSecurityViolation)
+    {
+        if (pathListP is null)
+        {
+            if (expectedCount > 0)
+            {
+                onPathSecurityViolation?.Invoke();
+                throw new InvalidDataException(
+                    $"Directory diff '{diffFilePath}' declares {expectedCount} {kind} paths with null path list.");
+            }
+
+            return 0;
+        }
+
+        if (!pathListP->IsInitialized || pathListP->IsDisposed)
+        {
+            onPathSecurityViolation?.Invoke();
+            throw new InvalidDataException(
+                $"Directory diff '{diffFilePath}' exposed uninitialized or disposed {kind} path list.");
+        }
+
+        Span<Utf16UnmanagedString> paths = HPatch.TryGetUnmanagedArraySpan(pathListP);
+        if (paths.Length < expectedCount)
+        {
+            onPathSecurityViolation?.Invoke();
+            throw new InvalidDataException(
+                $"Directory diff '{diffFilePath}' {kind} path count mismatch ({paths.Length} < {expectedCount}).");
+        }
+
+        for (int i = 0; i < paths.Length; i++)
+        {
+            if (!paths[i].IsInitialized || paths[i].IsDisposed)
+            {
+                onPathSecurityViolation?.Invoke();
+                throw new InvalidDataException(
+                    $"Directory diff '{diffFilePath}' contains uninitialized or disposed {kind} path entry at index {i}.");
+            }
+
+            ValidateSingleEntry(paths[i].ToString(), kind, diffFilePath, onPathSecurityViolation);
+        }
+
+        return paths.Length;
+    }
+
+    private static void ValidateSingleEntry(
+        string rawPath,
+        string kind,
+        string diffFilePath,
+        Action? onPathSecurityViolation)
+    {
+        try
+        {
+            _ = SafePathValidator.NormalizeRelativeKey(rawPath);
+        }
+        catch (InvalidDataException ex)
+        {
+            onPathSecurityViolation?.Invoke();
+            throw new InvalidDataException(
+                $"Directory diff '{diffFilePath}' contains unsafe {kind} path '{rawPath}'.",
+                ex);
         }
     }
 
@@ -375,10 +519,17 @@ internal static unsafe class HPatchZNative
                 {
                     lastNre = ex;
                 }
+                catch (Exception ex) when (ex is IndexOutOfRangeException or ArgumentOutOfRangeException)
+                {
+                    throw new InvalidDataException(
+                        $"Malformed HDiff metadata in '{diffFilePath}'.",
+                        ex);
+                }
 
-                // Allocate and zero a small unmanaged block to advance past any recycled dirty heap slot.
+                // Allocate and zero small unmanaged blocks to advance past any recycled dirty heap slot.
                 quarantinedAllocations.Add((nint)NativeMemory.AllocZeroed((nuint)sizeof(PatchMetadata)));
                 quarantinedAllocations.Add((nint)NativeMemory.AllocZeroed((nuint)sizeof(DirectoryPatchMetadata)));
+                quarantinedAllocations.Add((nint)NativeMemory.AllocZeroed((nuint)sizeof(UnmanagedArray<Utf16UnmanagedString>)));
             }
 
             throw new InvalidDataException(
@@ -418,7 +569,44 @@ internal static unsafe class HPatchZNative
                 !dm.IsInitialized ||
                 dm.IsDisposed ||
                 dm.InputPathCountSizeInfoP is null ||
+                dm.OutputPathCountSizeInfoP is null ||
                 dm.SameFilePathCountSizeInfoP is null)
+            {
+                return false;
+            }
+
+            if (dm.InputPathCountSizeInfoP->Count > 0 &&
+                !IsPathListValid(dm.InputPathListP, dm.InputPathCountSizeInfoP->Count))
+            {
+                return false;
+            }
+
+            if (dm.OutputPathCountSizeInfoP->Count > 0 &&
+                !IsPathListValid(dm.OutputPathListP, dm.OutputPathCountSizeInfoP->Count))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool IsPathListValid(UnmanagedArray<Utf16UnmanagedString>* listP, int expectedCount)
+    {
+        if (listP is null || !listP->IsInitialized || listP->IsDisposed || listP->Length < expectedCount)
+        {
+            return false;
+        }
+
+        Span<Utf16UnmanagedString> span = HPatch.TryGetUnmanagedArraySpan(listP);
+        if (span.Length < expectedCount)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < span.Length; i++)
+        {
+            if (!span[i].IsInitialized || span[i].IsDisposed)
             {
                 return false;
             }

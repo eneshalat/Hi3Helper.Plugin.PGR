@@ -390,6 +390,156 @@ public sealed partial class InstallerDownloadAndThrottleTests : IDisposable
         }
     }
 
+    [Fact]
+    public async Task DownloadFileWithResume_Cdn1ThrowsOperationCanceledOnTimeout_FailsOverToCdn2()
+    {
+        byte[] payload = CreateDeterministicBytes(16 * 1024, 67);
+        string expectedMd5 = Md5Hex(payload);
+
+        int cdn1Hits = 0;
+        int cdn2Hits = 0;
+        using var handler = new DelegatingMockHandler(request =>
+        {
+            if (request.RequestUri!.Host == "cdn1.example.invalid")
+            {
+                Interlocked.Increment(ref cdn1Hits);
+                throw new OperationCanceledException("Simulated internal read timeout");
+            }
+
+            Interlocked.Increment(ref cdn2Hits);
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new ByteArrayContent(payload)
+            });
+        });
+
+        using var http = new HttpClient(handler);
+        var store = new PgrPluginSettingsStore(_settingsDir);
+        using var gm = new PgrGameManager(CreateMockRegion("https://cdn1.example.invalid/"), store, http);
+        using var installer = new PgrGameInstaller(gm, http, _cacheDir);
+
+        string destPath = Path.Combine(_gameDir, "failover_oce.bin");
+        await installer.DownloadFileWithResumeAsync(
+            ["https://cdn1.example.invalid/", "https://cdn2.example.invalid/"],
+            "files/failover_oce.bin",
+            destPath,
+            payload.Length,
+            expectedMd5,
+            null,
+            nint.Zero,
+            null,
+            CancellationToken.None);
+
+        Assert.Equal(1, cdn1Hits);
+        Assert.Equal(1, cdn2Hits);
+        Assert.Equal(payload, File.ReadAllBytes(destPath));
+
+        // Verify external user cancellation still propagates without failing over
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            installer.DownloadFileWithResumeAsync(
+                ["https://cdn1.example.invalid/", "https://cdn2.example.invalid/"],
+                "files/cancelled.bin",
+                Path.Combine(_gameDir, "cancelled.bin"),
+                payload.Length,
+                expectedMd5,
+                null,
+                nint.Zero,
+                null,
+                cts.Token));
+        Assert.Equal(1, cdn2Hits);
+    }
+
+    [Fact]
+    public async Task DownloadUnlistedFile_SingleGetPerAttempt_OperationCanceledFailover_AndRetryDeltaRewind()
+    {
+        byte[] payload = CreateDeterministicBytes(12 * 1024, 83);
+        int cdn1Hits = 0;
+        int cdn2Hits = 0;
+
+        using var handler = new DelegatingMockHandler(request =>
+        {
+            if (request.RequestUri!.Host == "cdn1.example.invalid")
+            {
+                Interlocked.Increment(ref cdn1Hits);
+                throw new OperationCanceledException("Simulated CDN1 timeout");
+            }
+
+            int hit = Interlocked.Increment(ref cdn2Hits);
+            if (hit == 1)
+            {
+                // Return a stream that yields 2048 bytes and then throws IOException mid-stream so RetryableCopyToStreamTask retries.
+                var partialThenFail = new PartialFailStream(payload[..2048]);
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StreamContent(partialThenFail)
+                });
+            }
+
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new ByteArrayContent(payload)
+            });
+        });
+
+        using var http = new HttpClient(handler);
+        var store = new PgrPluginSettingsStore(_settingsDir);
+        using var gm = new PgrGameManager(CreateMockRegion("https://cdn1.example.invalid/"), store, http);
+        using var installer = new PgrGameInstaller(gm, http, _cacheDir);
+
+        string destPath = Path.Combine(_gameDir, "unlisted.krpdiff");
+        long netDelta = 0;
+        await installer.DownloadUnlistedFileAsync(
+            ["https://cdn1.example.invalid/", "https://cdn2.example.invalid/"],
+            "files/unlisted.krpdiff",
+            destPath,
+            nint.Zero,
+            delta => netDelta += delta,
+            CancellationToken.None);
+
+        Assert.Equal(1, cdn1Hits);
+        // 1 failed partial stream attempt + 1 successful retry = 2 total GETs on cdn2 (no redundant pre-GET).
+        Assert.Equal(2, cdn2Hits);
+        Assert.Equal(payload.Length, netDelta);
+        Assert.Equal(payload, File.ReadAllBytes(destPath));
+    }
+
+    private sealed class DelegatingMockHandler(Func<HttpRequestMessage, Task<HttpResponseMessage>> responder) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return responder(request);
+        }
+    }
+
+    private sealed class PartialFailStream(byte[] prefix) : Stream
+    {
+        private int _offset;
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => _offset; set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            if (_offset >= prefix.Length)
+            {
+                throw new IOException("Simulated mid-stream disconnect");
+            }
+
+            int toCopy = Math.Min(count, prefix.Length - _offset);
+            Buffer.BlockCopy(prefix, _offset, buffer, offset, toCopy);
+            _offset += toCopy;
+            return toCopy;
+        }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+
     private static unsafe void RegisterTestCallbacks()
     {
         nint regThrottlePtr = GetRequiredExportPointer("RegisterSpeedThrottlerService");

@@ -431,4 +431,19 @@ public sealed class KuroApiClientTests : IDisposable
         Assert.Equal("Patch Event", info?.Guidance?.Activity?.Contents?[0].Content);
         Assert.Single(info?.Slideshow ?? []);
     }
+
+    [Theory]
+    [InlineData("https://evil.example/payload")]
+    [InlineData("http://evil.example/payload")]
+    [InlineData("//evil.example/payload")]
+    [InlineData(@"\\evil.example\payload")]
+    [InlineData("../escape")]
+    [InlineData("sub/../../escape")]
+    [InlineData("sub/%2e%2e/escape")]
+    [InlineData("bad\0path")]
+    public void BuildCdnUri_UnsafeHostRedirectionOrTraversal_ThrowsInvalidDataException(string maliciousRelativePath)
+    {
+        Assert.Throws<InvalidDataException>(() =>
+            KuroApiClient.BuildCdnUri("https://cdn.example.com/sub/", maliciousRelativePath));
+    }
 }

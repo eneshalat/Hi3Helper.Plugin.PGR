@@ -189,7 +189,7 @@ internal partial class PgrGameInstaller
             {
                 throw;
             }
-            catch (Exception ex) when (ex is HttpRequestException or IOException or TaskCanceledException or InvalidDataException)
+            catch (Exception ex) when (ex is HttpRequestException or IOException or OperationCanceledException or InvalidDataException)
             {
                 lastException = ex;
             }

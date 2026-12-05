@@ -1,0 +1,72 @@
+using System;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices.Marshalling;
+using Hi3Helper.Plugin.Core;
+using Hi3Helper.Plugin.Core.Management.PresetConfig;
+using Hi3Helper.Plugin.Core.Update;
+using Hi3Helper.Plugin.PGR.Management.PresetConfig;
+using Hi3Helper.Plugin.PGR.Management.Settings;
+using Hi3Helper.Plugin.PGR.Utils;
+
+namespace Hi3Helper.Plugin.PGR;
+
+[GeneratedComClass]
+public partial class PgrPlugin : PluginBase, IDisposable
+{
+    private static readonly unsafe DateTime* CreationDatePtr = AllocateCreationDate();
+
+    private readonly PgrPluginSettingsStore _settingsStore;
+    private readonly PluginPresetConfigBase[] _presets;
+
+    public PgrPlugin()
+    {
+        _settingsStore = new PgrPluginSettingsStore();
+        _presets =
+        [
+            new PgrGlobalPresetConfig(_settingsStore),
+            new PgrCnPresetConfig(_settingsStore)
+        ];
+    }
+
+    public override void GetPluginName(out string result) =>
+        result = "Punishing: Gray Raven Plugin";
+
+    public override void GetPluginDescription(out string result) =>
+        result = "A plugin for Punishing: Gray Raven in Collapse Launcher";
+
+    public override void GetPluginAuthor(out string result) =>
+        result = "Collapse Project Team, Community";
+
+    public override unsafe void GetPluginCreationDate(out DateTime* result) =>
+        result = CreationDatePtr;
+
+    public override void GetPluginAppIconUrl(out string result) =>
+        result = PgrAssets.GetEmbeddedIconDataUri();
+
+    public override void GetNotificationPosterUrl(out string result) =>
+        result = string.Empty;
+
+    public override void GetPresetConfigCount(out int count) =>
+        count = _presets.Length;
+
+    public override void GetPresetConfig(int index, out IPluginPresetConfig result)
+    {
+        if ((uint)index >= (uint)_presets.Length)
+        {
+            throw new ArgumentOutOfRangeException(nameof(index), index, "Preset config index is out of range.");
+        }
+
+        result = _presets[index];
+    }
+
+    public override void GetPluginSelfUpdater(out IPluginSelfUpdate selfUpdate) =>
+        selfUpdate = new PgrPluginSelfUpdate(_settingsStore);
+
+    private static unsafe DateTime* AllocateCreationDate()
+    {
+        // RuntimeHelpers.AllocateTypeAssociatedMemory yields immovable unmanaged storage tied to the type lifetime.
+        DateTime* ptr = (DateTime*)RuntimeHelpers.AllocateTypeAssociatedMemory(typeof(PgrPlugin), sizeof(DateTime));
+        *ptr = new DateTime(2026, 12, 6, 0, 0, 0, DateTimeKind.Utc);
+        return ptr;
+    }
+}

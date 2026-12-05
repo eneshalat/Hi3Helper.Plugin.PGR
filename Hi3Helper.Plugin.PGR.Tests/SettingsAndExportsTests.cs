@@ -1,0 +1,457 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Net;
+using System.Net.Http;
+using System.Runtime.InteropServices;
+using System.Threading;
+using System.Threading.Tasks;
+using Hi3Helper.Plugin.Core;
+using Hi3Helper.Plugin.Core.DiscordPresence;
+using Hi3Helper.Plugin.Core.Management;
+using Hi3Helper.Plugin.Core.Management.PresetConfig;
+using Hi3Helper.Plugin.Core.UI.Settings;
+using Hi3Helper.Plugin.Core.Update;
+using Hi3Helper.Plugin.Core.Utility;
+using Hi3Helper.Plugin.PGR.Management;
+using Hi3Helper.Plugin.PGR.Management.Api;
+using Hi3Helper.Plugin.PGR.Management.PresetConfig;
+using Hi3Helper.Plugin.PGR.Management.Settings;
+using Hi3Helper.Plugin.PGR.Tests.Infrastructure;
+using Hi3Helper.Plugin.PGR.Utils;
+using Xunit;
+
+namespace Hi3Helper.Plugin.PGR.Tests;
+
+public sealed class SettingsAndExportsTests : IDisposable
+{
+    private readonly string _tempDir;
+    private readonly string _settingsDir;
+    private readonly string _gameDir;
+
+    public SettingsAndExportsTests()
+    {
+        _tempDir = Path.Combine(Path.GetTempPath(), $"pgr-settings-exports-tests-{Guid.NewGuid():N}");
+        _settingsDir = Path.Combine(_tempDir, "settings");
+        _gameDir = Path.Combine(_tempDir, "game");
+        Directory.CreateDirectory(_settingsDir);
+        Directory.CreateDirectory(_gameDir);
+    }
+
+    public void Dispose()
+    {
+        try
+        {
+            if (Directory.Exists(_tempDir))
+            {
+                Directory.Delete(_tempDir, recursive: true);
+            }
+        }
+        catch
+        {
+        }
+    }
+
+    private static HttpClient CreateNoAutoDecompressHttpClient() =>
+        new(new SocketsHttpHandler
+        {
+            AutomaticDecompression = DecompressionMethods.None
+        });
+
+    private sealed class TestExports : Exports
+    {
+        public bool CallIsGameRunningCore(
+            GameManagerExtension.RunGameFromGameManagerContext context,
+            out bool isGameRunning,
+            out DateTime gameStartTime) =>
+            IsGameRunningCore(context, out isGameRunning, out gameStartTime);
+
+        public bool CallKillRunningGameCore(
+            GameManagerExtension.RunGameFromGameManagerContext context,
+            out bool wasGameRunning,
+            out DateTime gameStartTime) =>
+            KillRunningGameCore(context, out wasGameRunning, out gameStartTime);
+
+        public bool CallGetCurrentDiscordPresenceInfoCore(
+            DiscordPresenceExtension.DiscordPresenceContext context,
+            out ulong presenceId,
+            out string? largeIconUrl,
+            out string? largeIconTooltip,
+            out string? smallIconUrl,
+            out string? smallIconTooltip) =>
+            GetCurrentDiscordPresenceInfoCore(
+                context,
+                out presenceId,
+                out largeIconUrl,
+                out largeIconTooltip,
+                out smallIconUrl,
+                out smallIconTooltip);
+
+        public GameSettingsPage CallGetGameSettingsPageCore(IPluginPresetConfig presetConfig) =>
+            GetGameSettingsPageCore(presetConfig);
+
+        public void CallSetGameSettingValueCore(IPluginPresetConfig presetConfig, string key, string value) =>
+            SetGameSettingValueCore(presetConfig, key, value);
+
+        public void CallApplyGameSettingsCore(IPluginPresetConfig presetConfig) =>
+            ApplyGameSettingsCore(presetConfig);
+    }
+
+    private sealed class TestableSelfUpdate(PgrPluginSettingsStore store) : PgrPluginSelfUpdate(store)
+    {
+        public string[] GetConfiguredCdnUrls() => BaseCdnUrlSpan.ToArray();
+    }
+
+    [Fact]
+    public unsafe void PgrPlugin_MetadataPresetsIconAndSelfUpdater_MatchSpecification()
+    {
+        using var plugin = new PgrPlugin();
+
+        plugin.GetPluginName(out string name);
+        plugin.GetPluginDescription(out string description);
+        plugin.GetPluginAuthor(out string author);
+        plugin.GetPluginCreationDate(out DateTime* creationDatePtr);
+        plugin.GetPluginAppIconUrl(out string iconUrl);
+        plugin.GetPresetConfigCount(out int presetCount);
+        plugin.GetPluginSelfUpdater(out IPluginSelfUpdate selfUpdater);
+
+        Assert.Equal("Punishing: Gray Raven Plugin", name);
+        Assert.Equal("A plugin for Punishing: Gray Raven in Collapse Launcher", description);
+        Assert.Equal("Collapse Project Team, Community", author);
+        Assert.True(creationDatePtr != null);
+        Assert.Equal(new DateTime(2026, 12, 6, 0, 0, 0, DateTimeKind.Utc), *creationDatePtr);
+        Assert.Equal(PgrAssets.GetEmbeddedIconDataUri(), iconUrl);
+        Assert.StartsWith("data:image/png;base64,", iconUrl, StringComparison.Ordinal);
+
+        Assert.Equal(2, presetCount);
+
+        plugin.GetPresetConfig(0, out IPluginPresetConfig globalPreset);
+        plugin.GetPresetConfig(1, out IPluginPresetConfig cnPreset);
+
+        try
+        {
+            globalPreset.comGet_ProfileName(out string globalProfile);
+            globalPreset.comGet_GameExecutableName(out string globalExe);
+            globalPreset.comGet_LauncherGameDirectoryName(out string globalDirName);
+            globalPreset.comGet_GameMainLanguage(out string globalLang);
+
+            cnPreset.comGet_ProfileName(out string cnProfile);
+            cnPreset.comGet_GameExecutableName(out string cnExe);
+            cnPreset.comGet_GameMainLanguage(out string cnLang);
+
+            Assert.Equal("PgrGlobal", globalProfile);
+            Assert.Equal("PGR.exe", globalExe);
+            Assert.Equal("Punishing Gray Raven", globalDirName);
+            Assert.Equal("en", globalLang);
+
+            Assert.Equal("PgrCn", cnProfile);
+            Assert.Equal("PGR.exe", cnExe);
+            Assert.Equal("zh-Hans", cnLang);
+
+            Assert.Throws<ArgumentOutOfRangeException>(() => plugin.GetPresetConfig(2, out _));
+            Assert.NotNull(selfUpdater);
+        }
+        finally
+        {
+            selfUpdater?.Free();
+            globalPreset?.Free();
+            cnPreset?.Free();
+        }
+    }
+
+    [Fact]
+    public void PgrPluginSelfUpdate_IncludesFiveCollapseMirrors_AndPrependsSettingsOverride()
+    {
+        var store = new PgrPluginSettingsStore(_settingsDir);
+        using var defaultUpdater = new TestableSelfUpdate(store);
+
+        string[] defaultUrls = defaultUpdater.GetConfiguredCdnUrls();
+        Assert.Equal(5, defaultUrls.Length);
+        Assert.All(defaultUrls, url => Assert.Contains("inhouse-plugin/pgr/", url, StringComparison.Ordinal));
+        Assert.Equal("https://r2.bagelnl.my.id/cl-cdn/inhouse-plugin/pgr/", defaultUrls[0]);
+        Assert.Equal("https://cdn.collapselauncher.com/cl-cdn/inhouse-plugin/pgr/", defaultUrls[1]);
+
+        store.SavePresetSettings(
+            PgrRegionDefinition.Global.ProfileName,
+            new PgrPresetUserSettings
+            {
+                SelfUpdateCdnOverride = "https://127.0.0.1:9999/custom-pgr-update"
+            });
+
+        using var overrideUpdater = new TestableSelfUpdate(store);
+        string[] overriddenUrls = overrideUpdater.GetConfiguredCdnUrls();
+
+        Assert.Equal(6, overriddenUrls.Length);
+        Assert.Equal("https://127.0.0.1:9999/custom-pgr-update/", overriddenUrls[0]);
+        Assert.Equal("https://r2.bagelnl.my.id/cl-cdn/inhouse-plugin/pgr/", overriddenUrls[1]);
+    }
+
+    [Fact]
+    public async Task PgrPresetConfigBase_Dispose_FreesGameInstallerAndAllComponents()
+    {
+        var store = new PgrPluginSettingsStore(_settingsDir);
+        using HttpClient httpClient = CreateNoAutoDecompressHttpClient();
+        var preset = new PgrGlobalPresetConfig(store, httpClient);
+
+        var installer = Assert.IsType<PgrGameInstaller>(preset.GameInstaller);
+        preset.Dispose();
+
+        Assert.Null(preset.GameInstaller);
+        Assert.Null(preset.GameManager);
+        Assert.Null(preset.LauncherApiMedia);
+        Assert.Null(preset.LauncherApiNews);
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => installer.InitializeAsync(CancellationToken.None));
+    }
+
+    [Fact]
+    public void PgrGameSettings_CreatePage_ExposesAllFourKeys_AndValidatesDiscoveryUrlOverride()
+    {
+        var store = new PgrPluginSettingsStore(_settingsDir);
+        using HttpClient httpClient = CreateNoAutoDecompressHttpClient();
+        using var preset = new PgrGlobalPresetConfig(store, httpClient);
+        var settings = new PgrGameSettings(preset);
+
+        GameSettingsPage page = settings.CreatePage();
+        Assert.Equal(2, page.Sections.Count);
+        Assert.Equal("Launch", page.Sections[0].Title);
+        Assert.Equal("Kuro API Override", page.Sections[1].Title);
+
+        List<GameSettingEntry> allEntries = page.Sections.SelectMany(s => s.Entries).ToList();
+        Assert.Equal(4, allEntries.Count);
+        Assert.Contains(allEntries, e => e.Key == "launch.custom_arguments" && e.Kind == GameSettingKind.Text);
+        Assert.Contains(allEntries, e => e.Key == "api.token_override" && e.Kind == GameSettingKind.Text);
+        Assert.Contains(allEntries, e => e.Key == "api.app_id_override" && e.Kind == GameSettingKind.Text);
+        Assert.Contains(allEntries, e => e.Key == "api.discovery_url_override" && e.Kind == GameSettingKind.Text);
+
+        string json = GameSettingsPageSerializer.Serialize(page);
+        GameSettingsPage? roundTripped = GameSettingsPageSerializer.Deserialize(json);
+        Assert.NotNull(roundTripped);
+        Assert.Equal(2, roundTripped.Sections.Count);
+
+        Assert.Throws<ArgumentException>(() => settings.SetValue("api.discovery_url_override", "not-a-valid-url"));
+        Assert.Throws<ArgumentException>(() => settings.SetValue("api.discovery_url_override", "ftp://invalid.example.com"));
+        Assert.Throws<ArgumentException>(() => settings.SetValue("api.discovery_url_override", "/relative/path"));
+        Assert.Throws<ArgumentException>(() => settings.SetValue("unknown.key", "value"));
+
+        settings.SetValue("api.discovery_url_override", "https://custom-discovery.example.com");
+        settings.SetValue("api.discovery_url_override", string.Empty);
+    }
+
+    [Fact]
+    public async Task ExportsGameSettings_Apply_Turns403StaleTokenInto200Ok_AndPreservesSelfUpdateOverride()
+    {
+        await using var server = new MockKuroServer();
+        string baseUrl = server.BaseUri.ToString().TrimEnd('/');
+
+        server.MapStatus(
+            "/launcher/game/G143/50015_StaleToken/index.json",
+            403,
+            "<Error><Code>AccessDenied</Code></Error>",
+            "application/xml");
+
+        const string freshIndexJson = """
+            {
+              "default": {
+                "cdnList": [
+                  { "url": "https://cdn.example.com/", "P": 5000, "K1": 1, "K2": 1 }
+                ],
+                "version": "4.9.0",
+                "resources": "launcher/game/G143/4.9.0/resource.json",
+                "resourcesBasePath": "launcher/game/G143/4.9.0/resources/",
+                "config": {
+                  "version": "4.9.0",
+                  "indexFile": "launcher/game/G143/4.9.0/indexFile.json",
+                  "indexFileMd5": "abcdef",
+                  "baseUrl": "launcher/game/G143/4.9.0/",
+                  "size": 100,
+                  "unCompressSize": 200
+                }
+              }
+            }
+            """;
+
+        server.MapJson("/launcher/game/G143/50015_FreshToken/index.json", freshIndexJson);
+
+        var store = new PgrPluginSettingsStore(_settingsDir);
+        store.SavePresetSettings(
+            PgrRegionDefinition.Global.ProfileName,
+            new PgrPresetUserSettings
+            {
+                TokenOverride = "StaleToken",
+                DiscoveryUrlOverride = baseUrl,
+                SelfUpdateCdnOverride = "https://mirror.example.com/pgr/"
+            });
+
+        using HttpClient httpClient = CreateNoAutoDecompressHttpClient();
+        using var preset = new PgrGlobalPresetConfig(store, httpClient);
+        var exports = new TestExports();
+
+        await Assert.ThrowsAsync<KuroTokenInvalidException>(() =>
+            preset.PgrGameManager.InitializeAsync(CancellationToken.None));
+
+        GameSettingsPage page = exports.CallGetGameSettingsPageCore(preset);
+        Assert.Equal("StaleToken", page.Sections[1].Entries.Single(e => e.Key == "api.token_override").Value);
+
+        exports.CallSetGameSettingValueCore(preset, "launch.custom_arguments", "-popupwindow");
+        exports.CallSetGameSettingValueCore(preset, "api.token_override", "FreshToken");
+        exports.CallApplyGameSettingsCore(preset);
+
+        int initResult = await preset.PgrGameManager.InitializeAsync(CancellationToken.None);
+        Assert.Equal(0, initResult);
+
+        preset.PgrGameManager.GetApiGameVersion(out GameVersion apiVersion);
+        Assert.Equal(new GameVersion(4, 9, 0, 0), apiVersion);
+
+        PgrPresetUserSettings persistedGlobal = store.GetPresetSettings(PgrRegionDefinition.Global.ProfileName);
+        Assert.Equal("FreshToken", persistedGlobal.TokenOverride);
+        Assert.Equal("-popupwindow", persistedGlobal.CustomLaunchArguments);
+        Assert.Equal(baseUrl, persistedGlobal.DiscoveryUrlOverride);
+        Assert.Equal("https://mirror.example.com/pgr/", persistedGlobal.SelfUpdateCdnOverride);
+
+        PgrPresetUserSettings persistedCn = store.GetPresetSettings(PgrRegionDefinition.CnOfficial.ProfileName);
+        Assert.Null(persistedCn.TokenOverride);
+    }
+
+    [Theory]
+    [InlineData("ACE-Service64", true)]
+    [InlineData("ACE-Service64.exe", true)]
+    [InlineData("ace-setup64", true)]
+    [InlineData("SGuard64", true)]
+    [InlineData("SGuardSvc64", true)]
+    [InlineData("AntiCheatExpert", true)]
+    [InlineData("AntiCheatExpertService.exe", true)]
+    [InlineData("PGR", false)]
+    [InlineData("PGR.exe", false)]
+    [InlineData("PGRLauncher", false)]
+    public void PgrProcessTracker_IsAceHelperProcessName_FiltersAceHelpers(string processName, bool expected)
+    {
+        Assert.Equal(expected, PgrProcessTracker.IsAceHelperProcessName(processName));
+    }
+
+    [Fact]
+    public void PgrProcessTracker_MatchesGameExecutable_EnforcesExactDirAndElevatedFallback()
+    {
+        string expectedExe = Path.Combine(_gameDir, "PGR.exe");
+        string otherDirExe = Path.Combine(_tempDir, "other", "PGR.exe");
+        string aceInSameDir = Path.Combine(_gameDir, "ACE-Service64.exe");
+
+        Assert.True(PgrProcessTracker.MatchesGameExecutable("PGR", expectedExe, expectedExe));
+        Assert.True(PgrProcessTracker.MatchesGameExecutable("pgr", expectedExe.ToLowerInvariant(), expectedExe));
+        Assert.False(PgrProcessTracker.MatchesGameExecutable("PGR", otherDirExe, expectedExe));
+        Assert.False(PgrProcessTracker.MatchesGameExecutable("ACE-Service64", aceInSameDir, expectedExe));
+
+        Assert.True(PgrProcessTracker.MatchesGameExecutable("PGR", null, expectedExe));
+        Assert.False(PgrProcessTracker.MatchesGameExecutable("ACE-Service64", null, expectedExe));
+        Assert.False(PgrProcessTracker.MatchesGameExecutable("SGuard64", null, expectedExe));
+        Assert.False(PgrProcessTracker.MatchesGameExecutable("PGRHelper", null, expectedExe));
+    }
+
+    [Fact]
+    public void PgrProcessTracker_MergeLaunchArguments_CombinesWithoutInjectingKrqlv()
+    {
+        Assert.Equal(string.Empty, PgrProcessTracker.MergeLaunchArguments(null, "   "));
+        Assert.Equal("-screen-fullscreen 0", PgrProcessTracker.MergeLaunchArguments(" -screen-fullscreen 0 ", null));
+        Assert.Equal("-popupwindow", PgrProcessTracker.MergeLaunchArguments(null, " -popupwindow "));
+        Assert.Equal(
+            "-screen-fullscreen 0 -popupwindow -window-mode exclusive",
+            PgrProcessTracker.MergeLaunchArguments("-screen-fullscreen 0", "-popupwindow -window-mode exclusive"));
+        Assert.DoesNotContain("-krqlv", PgrProcessTracker.MergeLaunchArguments("-a", "-b"), StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void Exports_DiscordPresence_ReturnsFalseAndZeroPresenceId()
+    {
+        var store = new PgrPluginSettingsStore(_settingsDir);
+        using HttpClient httpClient = CreateNoAutoDecompressHttpClient();
+        using var preset = new PgrGlobalPresetConfig(store, httpClient);
+        var context = new DiscordPresenceExtension.DiscordPresenceContext(nint.Zero, preset);
+        var exports = new TestExports();
+
+        bool supported = exports.CallGetCurrentDiscordPresenceInfoCore(
+            context,
+            out ulong presenceId,
+            out string? largeIconUrl,
+            out string? largeIconTooltip,
+            out string? smallIconUrl,
+            out string? smallIconTooltip);
+
+        Assert.False(supported);
+        Assert.Equal(0UL, presenceId);
+        Assert.Null(largeIconUrl);
+        Assert.Null(largeIconTooltip);
+        Assert.Null(smallIconUrl);
+        Assert.Null(smallIconTooltip);
+    }
+
+    [Fact]
+    public void Exports_GameRunningAndKill_WhenNotRunning_ReturnsSupportedAndFalse()
+    {
+        var store = new PgrPluginSettingsStore(_settingsDir);
+        using HttpClient httpClient = CreateNoAutoDecompressHttpClient();
+        using var preset = new PgrGlobalPresetConfig(store, httpClient);
+        preset.PgrGameManager.SetGamePath(_gameDir);
+
+        var context = new GameManagerExtension.RunGameFromGameManagerContext
+        {
+            PresetConfig = preset,
+            GameManager = preset.PgrGameManager,
+            Plugin = null!,
+            PluginHandle = nint.Zero,
+            PrintGameLogCallback = null!
+        };
+
+        var exports = new TestExports();
+
+        bool runningSupported = exports.CallIsGameRunningCore(context, out bool isRunning, out DateTime startTime);
+        Assert.True(runningSupported);
+        Assert.False(isRunning);
+        Assert.Equal(default, startTime);
+
+        bool killSupported = exports.CallKillRunningGameCore(context, out bool wasRunning, out DateTime killStartTime);
+        Assert.True(killSupported);
+        Assert.False(wasRunning);
+        Assert.Equal(default, killStartTime);
+    }
+
+    [Fact]
+    public unsafe void Exports_TryGetApiExport_ResolvesCoreV1AndExtensionExports()
+    {
+        // Trigger static constructor of Exports which registers TryGetApiExport callbacks via SharedStaticV1Ext.Load<PgrPlugin>.
+        _ = new TestExports();
+        delegate* unmanaged[Cdecl]<char*, void**, int> tryGetExport = &Exports.TryGetApiExport;
+
+        ReadOnlySpan<string> expectedExports =
+        [
+            "GetPluginStandardVersion",
+            "GetPluginVersion",
+            "GetPlugin",
+            "LaunchGameFromGameManagerAsync",
+            "IsGameRunning",
+            "WaitRunningGameAsync",
+            "KillRunningGame",
+            "GetCurrentDiscordPresenceInfo",
+            "StartResizableWindowHookAsync",
+            "RegisterSpeedThrottlerService",
+            "SetPerFileProgressCallback",
+            "GetGameSettingsPage",
+            "SetGameSettingValue",
+            "ApplyGameSettings",
+            "GetCurrentPluginPath",
+            "GetCurrentPluginDirectory",
+            "GetCurrentLoaderPath",
+            "GetCurrentLoaderDirectory"
+        ];
+
+        foreach (string exportName in expectedExports)
+        {
+            fixed (char* namePtr = exportName)
+            {
+                void* delegatePtr = null;
+                int hr = tryGetExport(namePtr, &delegatePtr);
+                Assert.Equal(0, hr);
+                Assert.True(delegatePtr != null, $"Expected non-null export pointer for '{exportName}'.");
+            }
+        }
+    }
+}

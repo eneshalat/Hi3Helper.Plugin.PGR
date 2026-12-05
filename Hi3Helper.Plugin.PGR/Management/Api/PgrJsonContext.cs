@@ -1,0 +1,32 @@
+using System.Text.Json.Serialization;
+
+namespace Hi3Helper.Plugin.PGR.Management.Api;
+
+[JsonSourceGenerationOptions(PropertyNameCaseInsensitive = true, WriteIndented = true)]
+[JsonSerializable(typeof(KuroIndexResponse))]
+[JsonSerializable(typeof(KuroChannelConfig))]
+[JsonSerializable(typeof(KuroCdnNode))]
+[JsonSerializable(typeof(KuroGameConfigRef))]
+[JsonSerializable(typeof(KuroGameConfigExt))]
+[JsonSerializable(typeof(KuroResourceIndex))]
+[JsonSerializable(typeof(KuroPatchIndex))]
+[JsonSerializable(typeof(KuroResourceEntry))]
+[JsonSerializable(typeof(KuroChunkInfo))]
+[JsonSerializable(typeof(KuroPatchDeleteEntry))]
+[JsonSerializable(typeof(KuroPatchGroupInfo))]
+[JsonSerializable(typeof(KuroPatchFileRef))]
+[JsonSerializable(typeof(KuroLauncherIndexResponse))]
+[JsonSerializable(typeof(KuroFunctionCode))]
+[JsonSerializable(typeof(KuroBackgroundResponse))]
+[JsonSerializable(typeof(KuroInformationResponse))]
+[JsonSerializable(typeof(KuroGuidanceInfo))]
+[JsonSerializable(typeof(KuroGuidanceSection))]
+[JsonSerializable(typeof(KuroNewsItem))]
+[JsonSerializable(typeof(KuroSlideshowItem))]
+[JsonSerializable(typeof(KuroLauncherDownloadConfig))]
+[JsonSerializable(typeof(PgrPresetUserSettings))]
+[JsonSerializable(typeof(PgrPluginSettingsDocument))]
+[JsonSerializable(typeof(PgrFileHashCacheEntry))]
+[JsonSerializable(typeof(PgrFileHashCacheDocument))]
+[JsonSerializable(typeof(PgrPreloadStagingManifest))]
+internal partial class PgrJsonContext : JsonSerializerContext;

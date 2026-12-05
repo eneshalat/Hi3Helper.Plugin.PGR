@@ -16,9 +16,13 @@ namespace Hi3Helper.Plugin.PGR.Management.PresetConfig;
 internal abstract partial class PgrPresetConfigBase : PluginPresetConfigBase, IDisposable
 {
     private readonly List<string> _supportedLanguages;
-    private readonly PgrGameManager _typedGameManager;
-    private readonly PgrLauncherApiMedia _typedLauncherApiMedia;
-    private readonly PgrLauncherApiNews _typedLauncherApiNews;
+    private readonly HttpClient? _httpClientOverride;
+
+    private HttpClient? _sharedApiHttpClient;
+    private PgrGameManager? _typedGameManager;
+    private PgrLauncherApiMedia? _typedLauncherApiMedia;
+    private PgrLauncherApiNews? _typedLauncherApiNews;
+    private PgrGameInstaller? _typedGameInstaller;
 
     private ILauncherApiMedia? _launcherApiMedia;
     private ILauncherApiNews? _launcherApiNews;
@@ -32,23 +36,25 @@ internal abstract partial class PgrPresetConfigBase : PluginPresetConfigBase, ID
     {
         Region = region ?? throw new ArgumentNullException(nameof(region));
         SettingsStore = settingsStore ?? throw new ArgumentNullException(nameof(settingsStore));
+        _httpClientOverride = httpClientOverride;
 
         _supportedLanguages = new List<string>(region.SupportedLanguages);
-        _typedLauncherApiMedia = new PgrLauncherApiMedia(region, settingsStore, httpClientOverride);
-        _typedLauncherApiNews = new PgrLauncherApiNews(region, settingsStore, httpClientOverride);
-        _typedGameManager = new PgrGameManager(region, settingsStore, httpClientOverride);
-
-        _launcherApiMedia = _typedLauncherApiMedia;
-        _launcherApiNews = _typedLauncherApiNews;
-        _gameManager = _typedGameManager;
-        _gameInstaller = new PgrGameInstaller(_typedGameManager, httpClientOverride);
     }
 
     internal PgrRegionDefinition Region { get; }
 
     internal PgrPluginSettingsStore SettingsStore { get; }
 
-    internal PgrGameManager PgrGameManager => _typedGameManager;
+    internal PgrGameManager PgrGameManager
+    {
+        get
+        {
+            using (ThisInstanceLock.EnterScope())
+            {
+                return EnsureGameManagerUnlocked();
+            }
+        }
+    }
 
     public override string GameName => "Punishing: Gray Raven";
 
@@ -89,33 +95,104 @@ internal abstract partial class PgrPresetConfigBase : PluginPresetConfigBase, ID
 
     public override ILauncherApiMedia? LauncherApiMedia
     {
-        get => _launcherApiMedia;
-        set => _launcherApiMedia = value;
+        get
+        {
+            using (ThisInstanceLock.EnterScope())
+            {
+                return EnsureLauncherApiMediaUnlocked();
+            }
+        }
+        set
+        {
+            using (ThisInstanceLock.EnterScope())
+            {
+                _launcherApiMedia = value;
+                _typedLauncherApiMedia = value as PgrLauncherApiMedia;
+            }
+        }
     }
 
     public override ILauncherApiNews? LauncherApiNews
     {
-        get => _launcherApiNews;
-        set => _launcherApiNews = value;
+        get
+        {
+            using (ThisInstanceLock.EnterScope())
+            {
+                return EnsureLauncherApiNewsUnlocked();
+            }
+        }
+        set
+        {
+            using (ThisInstanceLock.EnterScope())
+            {
+                _launcherApiNews = value;
+                _typedLauncherApiNews = value as PgrLauncherApiNews;
+            }
+        }
     }
 
     public override IGameManager? GameManager
     {
-        get => _gameManager;
-        set => _gameManager = value;
+        get
+        {
+            using (ThisInstanceLock.EnterScope())
+            {
+                return EnsureGameManagerUnlocked();
+            }
+        }
+        set
+        {
+            using (ThisInstanceLock.EnterScope())
+            {
+                _gameManager = value;
+                _typedGameManager = value as PgrGameManager;
+            }
+        }
     }
 
     public override IGameInstaller? GameInstaller
     {
-        get => _gameInstaller;
-        set => _gameInstaller = value;
+        get
+        {
+            using (ThisInstanceLock.EnterScope())
+            {
+                return EnsureGameInstallerUnlocked();
+            }
+        }
+        set
+        {
+            using (ThisInstanceLock.EnterScope())
+            {
+                _gameInstaller = value;
+                _typedGameInstaller = value as PgrGameInstaller;
+            }
+        }
     }
 
     internal void InvalidateApiCaches()
     {
-        _typedGameManager.InvalidateCache();
-        _typedLauncherApiMedia.InvalidateCache();
-        _typedLauncherApiNews.InvalidateCache();
+        using (ThisInstanceLock.EnterScope())
+        {
+            if (_typedGameManager is { IsInstanceDisposed: false } gm)
+            {
+                gm.InvalidateCache();
+            }
+
+            if (_typedLauncherApiMedia is { IsInstanceDisposed: false } media)
+            {
+                media.InvalidateCache();
+            }
+
+            if (_typedLauncherApiNews is { IsInstanceDisposed: false } news)
+            {
+                news.InvalidateCache();
+            }
+
+            if (_typedGameInstaller is { IsInstanceDisposed: false } installer)
+            {
+                installer.InvalidateResourceCache();
+            }
+        }
     }
 
     public override void Dispose()
@@ -128,10 +205,84 @@ internal abstract partial class PgrPresetConfigBase : PluginPresetConfigBase, ID
             }
 
             _gameInstaller?.Free();
+            _launcherApiMedia?.Free();
+            _launcherApiNews?.Free();
+            _gameManager?.Free();
+
             _gameInstaller = null;
+            _typedGameInstaller = null;
+            _launcherApiMedia = null;
+            _typedLauncherApiMedia = null;
+            _launcherApiNews = null;
+            _typedLauncherApiNews = null;
+            _gameManager = null;
+            _typedGameManager = null;
+
+            _sharedApiHttpClient?.Dispose();
+            _sharedApiHttpClient = null;
+
+            IsDisposed = true;
         }
 
-        base.Dispose();
         GC.SuppressFinalize(this);
+    }
+
+    private HttpClient GetOrCreateSharedApiHttpClientUnlocked() =>
+        _httpClientOverride ?? (_sharedApiHttpClient ??= PgrGameManager.CreateDefaultHttpClient());
+
+    private ILauncherApiMedia EnsureLauncherApiMediaUnlocked()
+    {
+        IsDisposed = false;
+        if (_launcherApiMedia is null || (_launcherApiMedia is PgrLauncherApiMedia media && media.IsInstanceDisposed))
+        {
+            _typedLauncherApiMedia = new PgrLauncherApiMedia(Region, SettingsStore, GetOrCreateSharedApiHttpClientUnlocked());
+            _launcherApiMedia = _typedLauncherApiMedia;
+        }
+
+        return _launcherApiMedia;
+    }
+
+    private ILauncherApiNews EnsureLauncherApiNewsUnlocked()
+    {
+        IsDisposed = false;
+        if (_launcherApiNews is null || (_launcherApiNews is PgrLauncherApiNews news && news.IsInstanceDisposed))
+        {
+            _typedLauncherApiNews = new PgrLauncherApiNews(Region, SettingsStore, GetOrCreateSharedApiHttpClientUnlocked());
+            _launcherApiNews = _typedLauncherApiNews;
+        }
+
+        return _launcherApiNews;
+    }
+
+    private PgrGameManager EnsureGameManagerUnlocked()
+    {
+        IsDisposed = false;
+        if (_gameManager is null || (_gameManager is PgrGameManager gm && gm.IsInstanceDisposed))
+        {
+            _typedGameManager = new PgrGameManager(Region, SettingsStore, GetOrCreateSharedApiHttpClientUnlocked());
+            _gameManager = _typedGameManager;
+            return _typedGameManager;
+        }
+
+        return _typedGameManager ??= new PgrGameManager(Region, SettingsStore, GetOrCreateSharedApiHttpClientUnlocked());
+    }
+
+    private IGameInstaller EnsureGameInstallerUnlocked()
+    {
+        IsDisposed = false;
+        PgrGameManager manager = EnsureGameManagerUnlocked();
+        if (_gameInstaller is null ||
+            (_gameInstaller is PgrGameInstaller inst && (inst.IsInstanceDisposed || !ReferenceEquals(inst.GameManagerInstance, manager))))
+        {
+            if (_gameInstaller is PgrGameInstaller stale && !stale.IsInstanceDisposed)
+            {
+                stale.Free();
+            }
+
+            _typedGameInstaller = new PgrGameInstaller(manager, _httpClientOverride);
+            _gameInstaller = _typedGameInstaller;
+        }
+
+        return _gameInstaller;
     }
 }

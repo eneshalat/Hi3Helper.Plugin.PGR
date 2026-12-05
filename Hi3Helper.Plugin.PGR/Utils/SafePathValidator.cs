@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.IO;
 using System.Text;
 
@@ -6,6 +7,7 @@ namespace Hi3Helper.Plugin.PGR.Utils;
 
 internal static class SafePathValidator
 {
+    private static readonly SearchValues<char> InvalidFileNameChars = SearchValues.Create(Path.GetInvalidFileNameChars());
     public static string ResolveSafePath(string rootDirectory, string relativePath)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(rootDirectory);
@@ -54,6 +56,30 @@ internal static class SafePathValidator
         return normalizedKey;
     }
 
+    public static string PrepareRootPrefix(string rootDirectory, out string fullRoot)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(rootDirectory);
+        if (rootDirectory.IndexOf('\0') >= 0)
+        {
+            throw new ArgumentException("Root directory contains a NUL byte.", nameof(rootDirectory));
+        }
+
+        fullRoot = Path.GetFullPath(rootDirectory);
+        return fullRoot.EndsWith(Path.DirectorySeparatorChar) || fullRoot.EndsWith(Path.AltDirectorySeparatorChar)
+            ? fullRoot
+            : fullRoot + Path.DirectorySeparatorChar;
+    }
+
+    public static string ResolveNormalizedKey(string fullRoot, string rootWithSep, string normalizedKey)
+    {
+        if (!TryResolvePreparedNormalizedPath(fullRoot, rootWithSep, normalizedKey, out string fullPath))
+        {
+            throw new InvalidDataException($"Relative path escapes root directory: '{normalizedKey}'.");
+        }
+
+        return fullPath;
+    }
+
     private static bool TryResolveNormalizedPath(string rootDirectory, string normalizedKey, out string fullPath)
     {
         fullPath = string.Empty;
@@ -65,6 +91,20 @@ internal static class SafePathValidator
                 ? fullRoot
                 : fullRoot + Path.DirectorySeparatorChar;
 
+            return TryResolvePreparedNormalizedPath(fullRoot, rootWithSep, normalizedKey, out fullPath);
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return false;
+        }
+    }
+
+    private static bool TryResolvePreparedNormalizedPath(string fullRoot, string rootWithSep, string normalizedKey, out string fullPath)
+    {
+        fullPath = string.Empty;
+
+        try
+        {
             string nativeRelative = normalizedKey.Replace('/', Path.DirectorySeparatorChar);
             string candidate = Path.GetFullPath(Path.Combine(fullRoot, nativeRelative));
 
@@ -113,7 +153,6 @@ internal static class SafePathValidator
 
         string[] rawSegments = trimmed.Split(['/', '\\']);
         var sb = new StringBuilder(trimmed.Length);
-        char[] invalidNameChars = Path.GetInvalidFileNameChars();
 
         foreach (string segment in rawSegments)
         {
@@ -122,7 +161,7 @@ internal static class SafePathValidator
                 continue;
             }
 
-            if (segment == ".." || segment.IndexOfAny(invalidNameChars) >= 0)
+            if (segment == ".." || segment.AsSpan().ContainsAny(InvalidFileNameChars))
             {
                 return false;
             }

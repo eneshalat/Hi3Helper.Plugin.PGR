@@ -27,6 +27,8 @@ internal partial class PgrPluginSelfUpdate : PluginSelfUpdateBase, IDisposable
     private HttpClient? _updateHttpClient;
     private int _disposed;
 
+    internal bool IsInstanceDisposed => System.Threading.Volatile.Read(ref _disposed) != 0;
+
     public PgrPluginSelfUpdate(PgrPluginSettingsStore? settingsStore = null, HttpClient? httpClientOverride = null)
     {
         _settingsStore = settingsStore ?? new PgrPluginSettingsStore();

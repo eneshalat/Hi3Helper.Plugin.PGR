@@ -19,10 +19,12 @@ Regions are defined declaratively in [PgrRegionDefinition.cs](Hi3Helper.Plugin.P
 
 ## Sideloading in Collapse Launcher (`1.83.14+`)
 
-1. Build or download the packaged release containing `PGR.dll` and `manifest.json` (or the generated `.zip` package).
+1. Build or download the packaged release from `./dist`:
+   - **Collapse Launcher `1.83.14+` (including `<= 1.84.8`):** use `PGR_<version>_sideload.zip` (standard Deflate zip containing `manifest.json`, `PGR.dll`, `PGR.pdb`, and `Hi3Helper.Plugin.Core.pdb`), or extract `manifest.json` and all asset files together into a folder.
+   - **Collapse Launcher `1.84.10+` & CDN indexing:** `PGR_<version>_API-0.1.7.0_<date>.zip` (`.zstd`-compressed package produced by `PluginPackerAndIndexer` v1.3) is also supported.
 2. Open **Collapse Launcher** (`1.83.14` or newer).
 3. Go to **Settings → Open Plugin Management Menu**.
-4. Import/sideload the packaged plugin `.zip` (or point Collapse to the folder containing `PGR.dll` and `manifest.json`) and restart Collapse Launcher if prompted.
+4. Import/sideload `PGR_<version>_sideload.zip` (or `PGR_<version>_API-0.1.7.0_<date>.zip` on `1.84.10+`) and restart Collapse Launcher if prompted.
 5. Select **Punishing: Gray Raven** (`Global` or `CN Official`) from the game selector.
 
 ## Overriding Rotated Kuro Launcher Tokens & Endpoints
@@ -73,6 +75,6 @@ dotnet publish Hi3Helper.Plugin.PGR/Hi3Helper.Plugin.PGR.csproj -c Release -r wi
 $env:PGR_REQUIRE_AOT_DLL = "1"
 dotnet test Hi3Helper.Plugin.PGR.sln -c Release --filter FullyQualifiedName~NativeAotExportVerificationTests
 
-# Publish + index + package PGR.dll, manifest.json, and sideload .zip into ./dist
+# Publish + index + package manifest.json, all assets, PGR_<version>_sideload.zip, and Indexer .zstd .zip into ./dist
 powershell -ExecutionPolicy Bypass -File ./scripts/package-plugin.ps1
 ```

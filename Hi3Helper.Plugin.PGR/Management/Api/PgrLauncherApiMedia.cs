@@ -46,6 +46,19 @@ internal partial class PgrLauncherApiMedia : LauncherApiMediaBase, IDisposable
         _apiClient = new KuroApiClient(_httpClient, region, settingsStore);
     }
 
+    internal bool IsInstanceDisposed
+    {
+        get
+        {
+            using (ThisInstanceLock.EnterScope())
+            {
+                return _disposed;
+            }
+        }
+    }
+
+    internal HttpClient? CurrentHttpClient => _httpClient;
+
     protected override HttpClient ApiResponseHttpClient
     {
         get

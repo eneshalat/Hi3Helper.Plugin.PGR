@@ -48,6 +48,19 @@ internal partial class PgrLauncherApiNews : LauncherApiNewsBase, IDisposable
         _apiClient = new KuroApiClient(_httpClient, _region, settingsStore);
     }
 
+    internal bool IsInstanceDisposed
+    {
+        get
+        {
+            using (ThisInstanceLock.EnterScope())
+            {
+                return _disposed;
+            }
+        }
+    }
+
+    internal HttpClient? CurrentHttpClient => _httpClient;
+
     protected override HttpClient ApiResponseHttpClient
     {
         get

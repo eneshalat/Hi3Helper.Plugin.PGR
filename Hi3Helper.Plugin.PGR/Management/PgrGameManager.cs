@@ -37,6 +37,22 @@ internal partial class PgrGameManager : GameManagerBase, IDisposable
     private readonly bool _ownsHttpClient;
     private HttpClient? _httpClient;
     private bool _disposed;
+    private long _cacheGeneration;
+
+    internal bool IsInstanceDisposed
+    {
+        get
+        {
+            using (ThisInstanceLock.EnterScope())
+            {
+                return _disposed;
+            }
+        }
+    }
+
+    internal long CacheGeneration => Volatile.Read(ref _cacheGeneration);
+
+    internal HttpClient? CurrentHttpClient => _httpClient;
 
     internal PgrRegionDefinition Region { get; }
 
@@ -384,6 +400,7 @@ internal partial class PgrGameManager : GameManagerBase, IDisposable
 
     private void InvalidateCacheUnlocked()
     {
+        Interlocked.Increment(ref _cacheGeneration);
         CachedIndex = null;
         ActiveCdnRoots = [];
         CanonicalTargetVersionString = null;

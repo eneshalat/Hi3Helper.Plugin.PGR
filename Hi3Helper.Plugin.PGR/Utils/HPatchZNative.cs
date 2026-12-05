@@ -68,7 +68,7 @@ internal static unsafe class HPatchZNative
         }
         finally
         {
-            info.Dispose();
+            DisposeDiffInfoSafe(ref info);
         }
     }
 
@@ -168,7 +168,7 @@ internal static unsafe class HPatchZNative
         }
         finally
         {
-            info.Dispose();
+            DisposeDiffInfoSafe(ref info);
         }
     }
 
@@ -212,7 +212,7 @@ internal static unsafe class HPatchZNative
         }
         finally
         {
-            info.Dispose();
+            DisposeDiffInfoSafe(ref info);
         }
     }
 
@@ -543,6 +543,24 @@ internal static unsafe class HPatchZNative
                 NativeMemory.Free((void*)ptr);
             }
         }
+    }
+
+    private static void DisposeDiffInfoSafe(ref HDiffInfo info)
+    {
+        if (info.MetadataP is not null && info.MagicType == HDiffMagic.HDiff19)
+        {
+            var dm = (DirectoryPatchMetadata*)info.MetadataP;
+            if (dm->PatchMetadataP is not null)
+            {
+                PatchMetadata* pm = dm->PatchMetadataP;
+                pm->Dispose();
+                NativeMemory.Clear(pm, (nuint)sizeof(PatchMetadata));
+                NativeMemory.Free(pm);
+                dm->PatchMetadataP = null;
+            }
+        }
+
+        info.Dispose();
     }
 
     private static bool IsDiffInfoValid(ref HDiffInfo info)

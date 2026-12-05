@@ -10,6 +10,7 @@ using System.Threading.Tasks;
 using Hi3Helper.Plugin.Core;
 using Hi3Helper.Plugin.Core.DiscordPresence;
 using Hi3Helper.Plugin.Core.Management;
+using Hi3Helper.Plugin.Core.Management.Api;
 using Hi3Helper.Plugin.Core.Management.PresetConfig;
 using Hi3Helper.Plugin.Core.UI.Settings;
 using Hi3Helper.Plugin.Core.Update;
@@ -210,13 +211,23 @@ public sealed class SettingsAndExportsTests : IDisposable
         var preset = new PgrGlobalPresetConfig(store, httpClient);
 
         var installer = Assert.IsType<PgrGameInstaller>(preset.GameInstaller);
+        var gm = Assert.IsType<PgrGameManager>(preset.GameManager);
+        var media = Assert.IsType<PgrLauncherApiMedia>(preset.LauncherApiMedia);
+        var news = Assert.IsType<PgrLauncherApiNews>(preset.LauncherApiNews);
+
         preset.Dispose();
 
-        Assert.Null(preset.GameInstaller);
-        Assert.Null(preset.GameManager);
-        Assert.Null(preset.LauncherApiMedia);
-        Assert.Null(preset.LauncherApiNews);
+        Assert.True(installer.IsInstanceDisposed);
+        Assert.True(gm.IsInstanceDisposed);
+        Assert.True(media.IsInstanceDisposed);
+        Assert.True(news.IsInstanceDisposed);
         await Assert.ThrowsAsync<ObjectDisposedException>(() => installer.InitializeAsync(CancellationToken.None));
+
+        // Subsequent getters lazily recreate fresh, non-disposed instances for Collapse region/plugin reloads.
+        var recreatedInstaller = Assert.IsType<PgrGameInstaller>(preset.GameInstaller);
+        Assert.NotSame(installer, recreatedInstaller);
+        Assert.False(recreatedInstaller.IsInstanceDisposed);
+        preset.Dispose();
     }
 
     [Fact]
@@ -491,5 +502,149 @@ public sealed class SettingsAndExportsTests : IDisposable
             Assert.True(versionPtr != null);
             Assert.Equal(new GameVersion(0, 1, 0, 0), *versionPtr);
         }
+    }
+
+    [Fact]
+    public async Task PresetConfig_AfterFreeAndReload_RecreatesMediaNewsManagerAndInstallerCleanly()
+    {
+        await using var server = new MockKuroServer();
+        server.MapJson(
+            "/launcher/game/G143/50015_TestToken123/index.json",
+            """
+            {
+              "default": {
+                "cdnList": [{ "url": "https://cdn.example.com/", "P": 1000, "K1": 1, "K2": 1 }],
+                "version": "4.9.0",
+                "resources": "launcher/game/G143/4.9.1/resource.json",
+                "config": { "version": "4.9.0", "size": 1024 }
+              }
+            }
+            """);
+        server.MapJson(
+            "/launcher/launcher/50015_TestToken123/G143/index.json",
+            """{ "functionCode": { "background": "bg1", "backgroundSwitch": 1 } }""");
+        server.MapJson(
+            "/launcher/50015_TestToken123/G143/background/bg1/en.json",
+            """{ "functionSwitch": 1, "backgroundFile": "https://cdn.example.com/bg.mp4", "backgroundFileType": 2, "slogan": "https://cdn.example.com/logo.png" }""");
+        server.MapJson(
+            "/launcher/50015_TestToken123/G143/information/en.json",
+            """
+            {
+              "guidance": {
+                "activity": { "desc": "Events", "contents": [{ "content": "Event 1", "jumpUrl": "https://example.com/e1", "time": "2026-12-01" }] },
+                "notice": { "desc": "Notice", "contents": [] },
+                "news": { "desc": "News", "contents": [] }
+              },
+              "slideshow": []
+            }
+            """);
+
+        var store = new PgrPluginSettingsStore(_settingsDir);
+        store.SavePresetSettings(
+            PgrRegionDefinition.Global.ProfileName,
+            new PgrPresetUserSettings
+            {
+                TokenOverride = "TestToken123",
+                AppIdOverride = "50015",
+                DiscoveryUrlOverride = server.BaseUri.ToString()
+            });
+
+        using HttpClient httpClient = CreateNoAutoDecompressHttpClient();
+        using var preset = new PgrGlobalPresetConfig(store, httpClient);
+
+        // Simulate Collapse unloading/disposing the preset while NativeAOT keeps the singleton alive.
+        preset.Free();
+
+        preset.comGet_LauncherApiMedia(out ILauncherApiMedia? media1);
+        preset.comGet_LauncherApiNews(out ILauncherApiNews? news1);
+        preset.comGet_GameManager(out IGameManager? gm1);
+        preset.comGet_GameInstaller(out IGameInstaller? installer1);
+
+        Assert.NotNull(media1);
+        Assert.NotNull(news1);
+        Assert.NotNull(gm1);
+        Assert.NotNull(installer1);
+
+        var typedMedia1 = Assert.IsType<PgrLauncherApiMedia>(media1);
+        var typedNews1 = Assert.IsType<PgrLauncherApiNews>(news1);
+        var typedGm1 = Assert.IsType<PgrGameManager>(gm1);
+        Assert.False(typedMedia1.IsInstanceDisposed);
+        Assert.False(typedNews1.IsInstanceDisposed);
+        Assert.False(typedGm1.IsInstanceDisposed);
+
+        await typedMedia1.InitializeAsync(CancellationToken.None);
+        await typedNews1.InitializeAsync(CancellationToken.None);
+        await typedGm1.InitializeAsync(CancellationToken.None);
+
+        typedGm1.GetApiGameVersion(out GameVersion apiVersion);
+        Assert.Equal(new GameVersion(4, 9, 0), apiVersion);
+
+        typedMedia1.GetBackgroundEntries(out nint bgHandle, out int bgCount, out bool bgDisposable, out bool bgAllocated);
+        Assert.NotEqual(nint.Zero, bgHandle);
+        Assert.Equal(1, bgCount);
+        Assert.False(bgDisposable);
+        Assert.True(bgAllocated);
+
+        // Simulate PluginLauncherApiWrapper.Dispose() freeing media directly while preset stays active.
+        media1.Free();
+        Assert.True(typedMedia1.IsInstanceDisposed);
+
+        preset.comGet_LauncherApiMedia(out ILauncherApiMedia? media2);
+        var typedMedia2 = Assert.IsType<PgrLauncherApiMedia>(media2);
+        Assert.NotSame(media1, media2);
+        Assert.False(typedMedia2.IsInstanceDisposed);
+        await typedMedia2.InitializeAsync(CancellationToken.None);
+
+        // Subsequent Free() remains clean and idempotent across reload cycles.
+        preset.Free();
+        preset.Free();
+    }
+
+    [Fact]
+    public void PresetConfig_SharesSingleApiHttpClientAcrossManagerMediaAndNews()
+    {
+        var store = new PgrPluginSettingsStore(_settingsDir);
+        using var preset = new PgrGlobalPresetConfig(store);
+
+        var gm = Assert.IsType<PgrGameManager>(preset.GameManager);
+        var media = Assert.IsType<PgrLauncherApiMedia>(preset.LauncherApiMedia);
+        var news = Assert.IsType<PgrLauncherApiNews>(preset.LauncherApiNews);
+
+        Assert.NotNull(gm.CurrentHttpClient);
+        Assert.Same(gm.CurrentHttpClient, media.CurrentHttpClient);
+        Assert.Same(gm.CurrentHttpClient, news.CurrentHttpClient);
+
+        preset.Free();
+        Assert.True(gm.IsInstanceDisposed);
+        Assert.True(media.IsInstanceDisposed);
+        Assert.True(news.IsInstanceDisposed);
+    }
+
+    [Fact]
+    public void PgrPlugin_AfterDispose_RecreatesSelfUpdaterAndPresetsCleanly()
+    {
+        using var plugin = new PgrPlugin();
+        plugin.Free();
+
+        plugin.GetPluginSelfUpdater(out IPluginSelfUpdate updater1);
+        Assert.NotNull(updater1);
+        var typed1 = Assert.IsType<PgrPluginSelfUpdate>(updater1);
+        Assert.False(typed1.IsInstanceDisposed);
+
+        updater1.Free();
+        Assert.True(typed1.IsInstanceDisposed);
+
+        plugin.GetPluginSelfUpdater(out IPluginSelfUpdate updater2);
+        Assert.NotNull(updater2);
+        Assert.NotSame(updater1, updater2);
+        Assert.False(Assert.IsType<PgrPluginSelfUpdate>(updater2).IsInstanceDisposed);
+
+        plugin.GetPresetConfig(0, out IPluginPresetConfig preset);
+        Assert.NotNull(preset);
+        preset.comGet_LauncherApiMedia(out ILauncherApiMedia? media);
+        Assert.NotNull(media);
+
+        plugin.Free();
+        plugin.Free();
     }
 }

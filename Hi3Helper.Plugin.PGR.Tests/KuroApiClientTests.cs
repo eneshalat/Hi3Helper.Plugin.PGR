@@ -446,4 +446,55 @@ public sealed class KuroApiClientTests : IDisposable
         Assert.Throws<InvalidDataException>(() =>
             KuroApiClient.BuildCdnUri("https://cdn.example.com/sub/", maliciousRelativePath));
     }
+
+    [Fact]
+    public async Task FetchJsonRequests_SendAcceptEncodingGzipHeader_AndSniffGzipMagic()
+    {
+        await using var server = new MockKuroServer();
+        var acceptEncodingHeaders = new System.Collections.Generic.List<string?>();
+
+        byte[] GzipBytes(string text)
+        {
+            byte[] utf8 = System.Text.Encoding.UTF8.GetBytes(text);
+            using var ms = new MemoryStream();
+            using (var gz = new System.IO.Compression.GZipStream(ms, System.IO.Compression.CompressionLevel.Fastest, leaveOpen: true))
+            {
+                gz.Write(utf8, 0, utf8.Length);
+            }
+
+            return ms.ToArray();
+        }
+
+        async Task WriteGzipWithoutHeader(HttpListenerContext ctx, string json)
+        {
+            acceptEncodingHeaders.Add(ctx.Request.Headers["Accept-Encoding"]);
+            byte[] gz = GzipBytes(json);
+            ctx.Response.StatusCode = 200;
+            ctx.Response.ContentType = "application/octet-stream";
+            ctx.Response.ContentLength64 = gz.Length;
+            await ctx.Response.OutputStream.WriteAsync(gz).ConfigureAwait(false);
+        }
+
+        server.MapHandler("/launcher/game/G143/50015_TestToken123/index.json", ctx => WriteGzipWithoutHeader(ctx, SampleIndexJson));
+        server.MapHandler("/launcher/50015_TestToken123/G143/information/en.json", ctx => WriteGzipWithoutHeader(ctx, """{ "slideshow": [] }"""));
+        server.MapHandler("/cdn/resource.json", ctx => WriteGzipWithoutHeader(ctx, """{ "resource": [] }"""));
+
+        using HttpClient http = CreateNoAutoDecompressHttpClient();
+        var store = new PgrPluginSettingsStore(_tempDir);
+        var client = new KuroApiClient(http, CreateMockRegion(server.BaseUri.ToString()), store);
+
+        KuroIndexResponse index = await client.FetchGameIndexAsync(CancellationToken.None);
+        KuroInformationResponse? info = await client.FetchInformationAsync(CancellationToken.None);
+        KuroResourceIndex res = await client.FetchFromCdnJsonAsync(
+            [server.BaseUri.ToString()],
+            "cdn/resource.json",
+            PgrJsonContext.Default.KuroResourceIndex,
+            CancellationToken.None);
+
+        Assert.Equal("4.9.0", index.Default?.Version);
+        Assert.NotNull(info);
+        Assert.NotNull(res.Resource);
+        Assert.Equal(3, acceptEncodingHeaders.Count);
+        Assert.All(acceptEncodingHeaders, header => Assert.Contains("gzip", header ?? string.Empty, StringComparison.OrdinalIgnoreCase));
+    }
 }

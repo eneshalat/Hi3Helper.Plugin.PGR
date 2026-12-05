@@ -43,8 +43,22 @@ internal partial class PgrGameInstaller : GameInstallerBase, IDisposable
     private readonly PgrGameManager _gameManager;
     private readonly PgrFileHashCache _hashCache;
     private readonly bool _ownsHttpClient;
+    private readonly Lock _resourceCacheLock = new();
     private HttpClient? _downloadHttpClient;
+    private CachedChannelResourceManifest? _cachedChannelResources;
     private int _disposed;
+
+    internal bool IsInstanceDisposed => Volatile.Read(ref _disposed) != 0;
+
+    internal PgrGameManager GameManagerInstance => _gameManager;
+
+    private sealed record CachedChannelResourceManifest(
+        bool Preload,
+        string ResourcePath,
+        long ManagerCacheGeneration,
+        IReadOnlyList<string> CdnRoots,
+        string BasePath,
+        (string NormalizedKey, KuroResourceEntry Entry)[] Entries);
 
     public PgrGameInstaller(
         PgrGameManager gameManager,
@@ -113,6 +127,12 @@ internal partial class PgrGameInstaller : GameInstallerBase, IDisposable
         {
             case GameInstallerKind.Install:
             {
+                ulong? configSize = _gameManager.CachedIndex?.Default?.Config?.Size;
+                if (configSize is > 0)
+                {
+                    return (long)Math.Min(configSize.Value, (ulong)long.MaxValue);
+                }
+
                 (_, _, List<ValidatedResourceItem> items) = await LoadAndValidateChannelResourcesAsync(
                     installDir: null,
                     preload: false,
@@ -519,7 +539,16 @@ internal partial class PgrGameInstaller : GameInstallerBase, IDisposable
         }
 
         _downloadHttpClient = null;
+        InvalidateResourceCache();
         GC.SuppressFinalize(this);
+    }
+
+    internal void InvalidateResourceCache()
+    {
+        using (_resourceCacheLock.EnterScope())
+        {
+            _cachedChannelResources = null;
+        }
     }
 
     private HttpClient GetDownloadHttpClient()
@@ -539,52 +568,97 @@ internal partial class PgrGameInstaller : GameInstallerBase, IDisposable
             throw new InvalidDataException("Kuro index response does not contain a valid resources manifest path.");
         }
 
-        IReadOnlyList<string> cdnRoots = KuroApiClient.OrderCdnRoots(channel.CdnList);
-        if (cdnRoots.Count == 0)
+        string resourcePath = channel.Resources.Trim();
+        long managerCacheGeneration = _gameManager.CacheGeneration;
+
+        CachedChannelResourceManifest? cached;
+        using (_resourceCacheLock.EnterScope())
         {
-            cdnRoots = _gameManager.ActiveCdnRoots;
+            cached = _cachedChannelResources;
         }
 
-        if (cdnRoots.Count == 0)
+        if (cached is null ||
+            cached.Preload != preload ||
+            cached.ManagerCacheGeneration != managerCacheGeneration ||
+            !string.Equals(cached.ResourcePath, resourcePath, StringComparison.Ordinal))
         {
-            throw new InvalidDataException("Kuro index response does not contain any valid CDN roots.");
-        }
-
-        KuroResourceIndex resourceIndex = await _gameManager.ApiClient.FetchFromCdnJsonAsync(
-            cdnRoots,
-            channel.Resources,
-            PgrJsonContext.Default.KuroResourceIndex,
-            token).ConfigureAwait(false);
-
-        KuroResourceEntry[] rawEntries = resourceIndex.Resource ?? [];
-        var validated = new List<ValidatedResourceItem>(rawEntries.Length);
-        var seenKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-        foreach (KuroResourceEntry? entry in rawEntries)
-        {
-            if (entry is null || string.IsNullOrWhiteSpace(entry.Dest))
+            IReadOnlyList<string> cdnRoots = KuroApiClient.OrderCdnRoots(channel.CdnList);
+            if (cdnRoots.Count == 0)
             {
-                throw new InvalidDataException("Manifest resource entry has an empty destination path.");
+                cdnRoots = _gameManager.ActiveCdnRoots;
             }
 
-            string normalizedKey = SafePathValidator.NormalizeRelativeKey(entry.Dest);
-            string fullPath = !string.IsNullOrWhiteSpace(installDir)
-                ? SafePathValidator.ResolveSafePath(installDir, entry.Dest)
-                : normalizedKey;
-
-            if (!seenKeys.Add(normalizedKey))
+            if (cdnRoots.Count == 0)
             {
-                continue;
+                throw new InvalidDataException("Kuro index response does not contain any valid CDN roots.");
             }
 
-            validated.Add(new ValidatedResourceItem(normalizedKey, fullPath, entry));
+            KuroResourceIndex resourceIndex = await _gameManager.ApiClient.FetchFromCdnJsonAsync(
+                cdnRoots,
+                resourcePath,
+                PgrJsonContext.Default.KuroResourceIndex,
+                token).ConfigureAwait(false);
+
+            KuroResourceEntry[] rawEntries = resourceIndex.Resource ?? [];
+            var normalizedEntries = new List<(string NormalizedKey, KuroResourceEntry Entry)>(rawEntries.Length);
+            var seenKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            foreach (KuroResourceEntry? entry in rawEntries)
+            {
+                if (entry is null || string.IsNullOrWhiteSpace(entry.Dest))
+                {
+                    throw new InvalidDataException("Manifest resource entry has an empty destination path.");
+                }
+
+                string normalizedKey = SafePathValidator.NormalizeRelativeKey(entry.Dest);
+                if (!seenKeys.Add(normalizedKey))
+                {
+                    continue;
+                }
+
+                normalizedEntries.Add((normalizedKey, entry));
+            }
+
+            string basePath = !string.IsNullOrWhiteSpace(channel.ResourcesBasePath)
+                ? channel.ResourcesBasePath.Trim()
+                : (channel.Config?.BaseUrl?.Trim() ?? string.Empty);
+
+            cached = new CachedChannelResourceManifest(
+                preload,
+                resourcePath,
+                managerCacheGeneration,
+                cdnRoots,
+                basePath,
+                normalizedEntries.ToArray());
+
+            using (_resourceCacheLock.EnterScope())
+            {
+                if (_gameManager.CacheGeneration == managerCacheGeneration)
+                {
+                    _cachedChannelResources = cached;
+                }
+            }
         }
 
-        string basePath = !string.IsNullOrWhiteSpace(channel.ResourcesBasePath)
-            ? channel.ResourcesBasePath.Trim()
-            : (channel.Config?.BaseUrl?.Trim() ?? string.Empty);
+        var validated = new List<ValidatedResourceItem>(cached.Entries.Length);
+        if (!string.IsNullOrWhiteSpace(installDir))
+        {
+            string rootWithSep = SafePathValidator.PrepareRootPrefix(installDir, out string fullRoot);
+            foreach ((string normalizedKey, KuroResourceEntry entry) in cached.Entries)
+            {
+                string fullPath = SafePathValidator.ResolveNormalizedKey(fullRoot, rootWithSep, normalizedKey);
+                validated.Add(new ValidatedResourceItem(normalizedKey, fullPath, entry));
+            }
+        }
+        else
+        {
+            foreach ((string normalizedKey, KuroResourceEntry entry) in cached.Entries)
+            {
+                validated.Add(new ValidatedResourceItem(normalizedKey, normalizedKey, entry));
+            }
+        }
 
-        return (cdnRoots, basePath, validated);
+        return (cached.CdnRoots, cached.BasePath, validated);
     }
 
     private void FinalizeInstalledVersionConfig(string installDir, bool isUpdate = false)

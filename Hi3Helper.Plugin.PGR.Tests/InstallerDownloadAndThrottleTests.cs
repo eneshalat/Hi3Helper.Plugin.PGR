@@ -505,6 +505,116 @@ public sealed partial class InstallerDownloadAndThrottleTests : IDisposable
         Assert.Equal(payload, File.ReadAllBytes(destPath));
     }
 
+    [Fact]
+    public async Task GetGameSize_Install_UsesIndexConfigSizeWithoutFetchingResourceJson()
+    {
+        await using var server = new MockKuroServer();
+        const ulong expectedConfigSize = 68_417_752_404UL;
+
+        string fastIndexJson = $$"""
+            {
+              "default": {
+                "cdnList": [{ "url": "{{server.BaseUri}}", "P": 1000, "K1": 1, "K2": 1 }],
+                "version": "4.9.0",
+                "resources": "cdn/resource.json",
+                "resourcesBasePath": "cdn/resources/",
+                "config": { "version": "4.9.0", "size": {{expectedConfigSize}} }
+              }
+            }
+            """;
+
+        byte[] exeBytes = CreateDeterministicBytes(1024, 5);
+        byte[] dataBytes = CreateDeterministicBytes(2048, 6);
+        string resourceJson = $$"""
+            {
+              "resource": [
+                { "dest": "PGR.exe", "md5": "{{Md5Hex(exeBytes)}}", "size": {{exeBytes.Length}} },
+                { "dest": "PGR_Data/data.unity3d", "md5": "{{Md5Hex(dataBytes)}}", "size": {{dataBytes.Length}} }
+              ]
+            }
+            """;
+
+        server.MapJson("/launcher/game/G143/50015_TestToken123/index.json", fastIndexJson);
+        server.MapJson("/cdn/resource.json", resourceJson);
+
+        using HttpClient http = CreateNoAutoDecompressHttpClient();
+        var store = new PgrPluginSettingsStore(_settingsDir);
+        using var gm = new PgrGameManager(CreateMockRegion(server.BaseUri.ToString()), store, http);
+        using var installer = new PgrGameInstaller(gm, http, _cacheDir);
+
+        long fastSize = await installer.GetGameSizeInternalAsync(GameInstallerKind.Install, CancellationToken.None);
+        Assert.Equal((long)expectedConfigSize, fastSize);
+        Assert.Equal(0, server.GetRequestCount("/cdn/resource.json"));
+
+        // When config.size is absent/0, fall back to resource.json sum.
+        string fallbackIndexJson = $$"""
+            {
+              "default": {
+                "cdnList": [{ "url": "{{server.BaseUri}}", "P": 1000, "K1": 1, "K2": 1 }],
+                "version": "4.9.0",
+                "resources": "cdn/resource.json",
+                "resourcesBasePath": "cdn/resources/",
+                "config": { "version": "4.9.0", "size": 0 }
+              }
+            }
+            """;
+        server.MapJson("/launcher/game/G143/50015_TestToken123/index.json", fallbackIndexJson);
+        gm.InvalidateCache();
+        installer.InvalidateResourceCache();
+
+        long fallbackSize = await installer.GetGameSizeInternalAsync(GameInstallerKind.Install, CancellationToken.None);
+        Assert.Equal(exeBytes.Length + dataBytes.Length, fallbackSize);
+        Assert.Equal(1, server.GetRequestCount("/cdn/resource.json"));
+    }
+
+    [Fact]
+    public async Task LoadChannelResources_CachesParsedResourceJsonAcrossCalls_AndInvalidatesOnReset()
+    {
+        await using var server = new MockKuroServer();
+        byte[] exeBytes = CreateDeterministicBytes(1024, 9);
+        File.WriteAllBytes(Path.Combine(_gameDir, "PGR.exe"), exeBytes);
+
+        string indexJson = $$"""
+            {
+              "default": {
+                "cdnList": [{ "url": "{{server.BaseUri}}", "P": 1000, "K1": 1, "K2": 1 }],
+                "version": "4.9.0",
+                "resources": "cdn/resource.json",
+                "resourcesBasePath": "cdn/resources/",
+                "config": { "version": "4.9.0", "size": {{exeBytes.Length}} }
+              }
+            }
+            """;
+        string resourceJson = $$"""
+            {
+              "resource": [
+                { "dest": "PGR.exe", "md5": "{{Md5Hex(exeBytes)}}", "size": {{exeBytes.Length}} }
+              ]
+            }
+            """;
+
+        server.MapJson("/launcher/game/G143/50015_TestToken123/index.json", indexJson);
+        server.MapJson("/cdn/resource.json", resourceJson);
+
+        using HttpClient http = CreateNoAutoDecompressHttpClient();
+        var store = new PgrPluginSettingsStore(_settingsDir);
+        using var gm = new PgrGameManager(CreateMockRegion(server.BaseUri.ToString()), store, http);
+        gm.SetGamePath(_gameDir);
+        using var installer = new PgrGameInstaller(gm, http, _cacheDir);
+
+        long dl1 = await installer.GetGameDownloadedSizeInternalAsync(GameInstallerKind.Install, CancellationToken.None);
+        long dl2 = await installer.GetGameDownloadedSizeInternalAsync(GameInstallerKind.Install, CancellationToken.None);
+
+        Assert.Equal(exeBytes.Length, dl1);
+        Assert.Equal(exeBytes.Length, dl2);
+        Assert.Equal(1, server.GetRequestCount("/cdn/resource.json"));
+
+        gm.InvalidateCache();
+        long dl3 = await installer.GetGameDownloadedSizeInternalAsync(GameInstallerKind.Install, CancellationToken.None);
+        Assert.Equal(exeBytes.Length, dl3);
+        Assert.Equal(2, server.GetRequestCount("/cdn/resource.json"));
+    }
+
     private sealed class DelegatingMockHandler(Func<HttpRequestMessage, Task<HttpResponseMessage>> responder) : HttpMessageHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)

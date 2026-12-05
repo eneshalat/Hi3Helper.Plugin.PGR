@@ -4,6 +4,7 @@ using System.IO;
 using System.IO.Compression;
 using System.Net;
 using System.Net.Http;
+using System.Net.Http.Headers;
 using System.Runtime.ExceptionServices;
 using System.Text;
 using System.Text.Json;
@@ -87,9 +88,7 @@ internal sealed class KuroApiClient
 
             try
             {
-                using HttpResponseMessage response = await _httpClient
-                    .GetAsync(uri, HttpCompletionOption.ResponseContentRead, token)
-                    .ConfigureAwait(false);
+                using HttpResponseMessage response = await SendJsonGetAsync(uri, token).ConfigureAwait(false);
 
                 byte[] rawBytes = await response.Content.ReadAsByteArrayAsync(token).ConfigureAwait(false);
                 int statusCode = (int)response.StatusCode;
@@ -229,9 +228,7 @@ internal sealed class KuroApiClient
             Uri targetUri = BuildCdnUri(cdnRoot, relativePath);
             try
             {
-                using HttpResponseMessage response = await _httpClient
-                    .GetAsync(targetUri, HttpCompletionOption.ResponseContentRead, token)
-                    .ConfigureAwait(false);
+                using HttpResponseMessage response = await SendJsonGetAsync(targetUri, token).ConfigureAwait(false);
 
                 if (!response.IsSuccessStatusCode)
                 {
@@ -430,9 +427,7 @@ internal sealed class KuroApiClient
 
             try
             {
-                using HttpResponseMessage response = await _httpClient
-                    .GetAsync(uri, HttpCompletionOption.ResponseContentRead, token)
-                    .ConfigureAwait(false);
+                using HttpResponseMessage response = await SendJsonGetAsync(uri, token).ConfigureAwait(false);
 
                 if (!response.IsSuccessStatusCode)
                 {
@@ -483,6 +478,13 @@ internal sealed class KuroApiClient
             : _region.DiscoveryHosts;
 
         return (hosts, appId, apiToken);
+    }
+
+    private async Task<HttpResponseMessage> SendJsonGetAsync(Uri uri, CancellationToken token)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Get, uri);
+        request.Headers.AcceptEncoding.Add(new StringWithQualityHeaderValue("gzip"));
+        return await _httpClient.SendAsync(request, HttpCompletionOption.ResponseContentRead, token).ConfigureAwait(false);
     }
 
     private static bool ContainsOssNoSuchKey(byte[] payload)

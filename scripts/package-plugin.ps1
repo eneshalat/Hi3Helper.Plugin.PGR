@@ -122,12 +122,51 @@ if ($zipFiles.Count -eq 0) {
     throw "Indexer did not produce a .zip package in '$publishDir'."
 }
 
+$manifest = Get-Content -Path $manifestSrc -Raw | ConvertFrom-Json
+$pluginVersion = if ($null -ne $manifest.PluginVersion -and -not [string]::IsNullOrWhiteSpace([string]$manifest.PluginVersion)) {
+    [string]$manifest.PluginVersion
+} else {
+    "0.1.0.0"
+}
+
+$assetFileNames = New-Object System.Collections.Generic.List[string]
+if ($null -ne $manifest.Assets) {
+    foreach ($asset in $manifest.Assets) {
+        $assetName = [string]$asset.FilePath
+        if (-not [string]::IsNullOrWhiteSpace($assetName)) {
+            $assetFileNames.Add($assetName)
+        }
+    }
+}
+
+if (-not ($assetFileNames -contains "PGR.dll")) {
+    $assetFileNames.Add("PGR.dll")
+}
+
 New-Item -ItemType Directory -Path $resolvedOutputDir -Force | Out-Null
 
-$dllDest = Join-Path $resolvedOutputDir "PGR.dll"
+foreach ($staleZip in @(Get-ChildItem -Path $resolvedOutputDir -Filter "*.zip" -File)) {
+    Remove-Item -Path $staleZip.FullName -Force
+}
+
 $manifestDest = Join-Path $resolvedOutputDir "manifest.json"
-Copy-Item -Path $publishedDll -Destination $dllDest -Force
 Copy-Item -Path $manifestSrc -Destination $manifestDest -Force
+
+$copiedAssets = @()
+foreach ($assetName in $assetFileNames) {
+    $assetSrc = Join-Path $publishDir $assetName
+    if (-not (Test-Path $assetSrc)) {
+        throw "Manifest asset '$assetName' was not found at '$assetSrc'."
+    }
+
+    $assetDest = Join-Path $resolvedOutputDir $assetName
+    $assetDestDir = Split-Path -Parent $assetDest
+    if (-not [string]::IsNullOrWhiteSpace($assetDestDir)) {
+        New-Item -ItemType Directory -Path $assetDestDir -Force | Out-Null
+    }
+    Copy-Item -Path $assetSrc -Destination $assetDest -Force
+    $copiedAssets += $assetDest
+}
 
 $copiedZips = @()
 foreach ($zip in $zipFiles) {
@@ -136,9 +175,49 @@ foreach ($zip in $zipFiles) {
     $copiedZips += $zipDest
 }
 
+Add-Type -AssemblyName System.IO.Compression
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+
+$sideloadZipName = "PGR_${pluginVersion}_sideload.zip"
+$sideloadZipPath = Join-Path $resolvedOutputDir $sideloadZipName
+if (Test-Path $sideloadZipPath) {
+    Remove-Item -Path $sideloadZipPath -Force
+}
+
+$sideloadEntries = @("manifest.json") + @($assetFileNames)
+$archive = [System.IO.Compression.ZipFile]::Open($sideloadZipPath, [System.IO.Compression.ZipArchiveMode]::Create)
+try {
+    foreach ($entryName in $sideloadEntries) {
+        $srcFile = Join-Path $publishDir $entryName
+        $normalizedEntryName = $entryName.Replace('\', '/')
+        [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+            $archive,
+            $srcFile,
+            $normalizedEntryName,
+            [System.IO.Compression.CompressionLevel]::Optimal) | Out-Null
+    }
+}
+finally {
+    $archive.Dispose()
+}
+
+$verifyArchive = [System.IO.Compression.ZipFile]::OpenRead($sideloadZipPath)
+try {
+    $entryNames = @($verifyArchive.Entries | ForEach-Object { $_.FullName })
+    if (-not ($entryNames -contains "manifest.json") -or -not ($entryNames -contains "PGR.dll")) {
+        throw "Sideload zip '$sideloadZipPath' is missing required entries."
+    }
+}
+finally {
+    $verifyArchive.Dispose()
+}
+
 Write-Host "==> Step 4: Packaged artifacts ready in '$resolvedOutputDir':"
-Write-Host "    DLL      : $dllDest"
-Write-Host "    Manifest : $manifestDest"
+Write-Host "    Manifest      : $manifestDest"
+foreach ($assetDest in $copiedAssets) {
+    Write-Host "    Asset         : $assetDest"
+}
+Write-Host "    Sideload (<=1.84.8 & 1.83.14+) : $sideloadZipPath"
 foreach ($zipDest in $copiedZips) {
-    Write-Host "    Package  : $zipDest"
+    Write-Host "    Indexer  (1.84.10+ / CDN)      : $zipDest"
 }

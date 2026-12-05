@@ -58,28 +58,41 @@ public partial class PgrPlugin : PluginBase, IDisposable
             throw new ArgumentOutOfRangeException(nameof(index), index, "Preset config index is out of range.");
         }
 
+        using (ThisInstanceLock.EnterScope())
+        {
+            IsDisposed = false;
+            System.Threading.Volatile.Write(ref _disposed, 0);
+        }
+
         result = _presets[index];
     }
 
     public override void GetPluginSelfUpdater(out IPluginSelfUpdate selfUpdate)
     {
-        ObjectDisposedException.ThrowIf(System.Threading.Volatile.Read(ref _disposed) != 0, this);
-        selfUpdate = _selfUpdaterInstance ??= new PgrPluginSelfUpdate(_settingsStore);
+        using (ThisInstanceLock.EnterScope())
+        {
+            IsDisposed = false;
+            System.Threading.Volatile.Write(ref _disposed, 0);
+            if (_selfUpdaterInstance is null || _selfUpdaterInstance.IsInstanceDisposed)
+            {
+                _selfUpdaterInstance = new PgrPluginSelfUpdate(_settingsStore);
+            }
+
+            selfUpdate = _selfUpdaterInstance;
+        }
     }
 
     public override void Dispose()
     {
-        if (System.Threading.Interlocked.Exchange(ref _disposed, 1) != 0)
+        using (ThisInstanceLock.EnterScope())
         {
-            return;
-        }
+            if (System.Threading.Interlocked.Exchange(ref _disposed, 1) != 0)
+            {
+                return;
+            }
 
-        _selfUpdaterInstance?.Free();
-        _selfUpdaterInstance = null;
-
-        foreach (PluginPresetConfigBase preset in _presets)
-        {
-            preset.Free();
+            _selfUpdaterInstance?.Free();
+            _selfUpdaterInstance = null;
         }
 
         base.Dispose();

@@ -266,6 +266,11 @@ internal partial class PgrGameInstaller
         }
 
         _hashCache.Save();
+        if (repairCorrupted && File.Exists(Path.Combine(installDir, PgrGameManager.InstallingMarkerFileName)))
+        {
+            FinalizeInstalledVersionConfig(installDir);
+        }
+
         ReportProgressState(progressStateDelegate, InstallProgressState.Completed);
 
         return new VerifyAndRepairResult

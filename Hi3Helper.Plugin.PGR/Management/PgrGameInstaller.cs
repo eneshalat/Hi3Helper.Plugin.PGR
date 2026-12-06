@@ -28,6 +28,7 @@ internal partial class PgrGameInstaller : GameInstallerBase, IDisposable
         "PGR.exe",
         "version.json",
         "launcherDownloadConfig.json",
+        PgrGameManager.InstallingMarkerFileName,
         "baselib.dll",
         "GameAssembly.dll",
         "PGRBase.dll",
@@ -293,6 +294,11 @@ internal partial class PgrGameInstaller : GameInstallerBase, IDisposable
     {
         Directory.CreateDirectory(installDir);
 
+        if (finalizeVersion && !isUpdate)
+        {
+            WriteInstallingMarker(installDir);
+        }
+
         long totalBytes = SumEntrySizes(items);
         int totalCount = items.Count;
         long downloadedBytes = 0;
@@ -308,171 +314,184 @@ internal partial class PgrGameInstaller : GameInstallerBase, IDisposable
             CancellationToken = token
         };
 
-        await Parallel.ForEachAsync(items, parallelOptions, async (item, ct) =>
+        bool anyVerifiedThisRun = false;
+        try
         {
-            manifestKeys.TryAdd(item.RelativeKey, 0);
-
-            long expectedSize = (long)Math.Min(item.Entry.Size, (ulong)long.MaxValue);
-            if (await IsExistingFileValidAsync(item.RelativeKey, item.FullPath, expectedSize, item.Entry.Md5, ct).ConfigureAwait(false))
+            await Parallel.ForEachAsync(items, parallelOptions, async (item, ct) =>
             {
-                long updatedBytes = Interlocked.Add(ref downloadedBytes, expectedSize);
-                int updatedCount = Interlocked.Increment(ref downloadedCount);
-                ReportProgress(progressDelegate, updatedBytes, totalBytes, updatedCount, totalCount, 1, 2);
-                return;
-            }
+                manifestKeys.TryAdd(item.RelativeKey, 0);
 
-            string? preloadedPath = await TryGetValidPreloadedFileAsync(
-                preloadDir,
-                item.RelativeKey,
-                expectedSize,
-                item.Entry.Md5,
-                ct).ConfigureAwait(false);
+                long expectedSize = (long)Math.Min(item.Entry.Size, (ulong)long.MaxValue);
+                if (await IsExistingFileValidAsync(item.RelativeKey, item.FullPath, expectedSize, item.Entry.Md5, ct).ConfigureAwait(false))
+                {
+                    long updatedBytes = Interlocked.Add(ref downloadedBytes, expectedSize);
+                    int updatedCount = Interlocked.Increment(ref downloadedCount);
+                    ReportProgress(progressDelegate, updatedBytes, totalBytes, updatedCount, totalCount, 1, 2);
+                    return;
+                }
 
-            if (preloadedPath is not null)
+                string? preloadedPath = await TryGetValidPreloadedFileAsync(
+                    preloadDir,
+                    item.RelativeKey,
+                    expectedSize,
+                    item.Entry.Md5,
+                    ct).ConfigureAwait(false);
+
+                if (preloadedPath is not null)
+                {
+                    string tmpCopyPath = item.FullPath + ".pgrstage.tmp";
+                    Directory.CreateDirectory(Path.GetDirectoryName(item.FullPath)!);
+                    File.Copy(preloadedPath, tmpCopyPath, overwrite: true);
+                    try
+                    {
+                        AtomicSwapBatchWithRollback([new SwapFileOperation(tmpCopyPath, item.FullPath)], OnBeforeSwapDestinationMove);
+                    }
+                    finally
+                    {
+                        DeleteFileIfExists(tmpCopyPath);
+                    }
+
+                    var preloadedInfo = new FileInfo(item.FullPath);
+                    string preloadedMd5 = !string.IsNullOrWhiteSpace(item.Entry.Md5)
+                        ? item.Entry.Md5.Trim().ToLowerInvariant()
+                        : await ComputeFileMd5HexAsync(item.FullPath, ct).ConfigureAwait(false);
+                    _hashCache.SetVerifiedMd5(item.RelativeKey, preloadedInfo.Length, preloadedInfo.LastWriteTimeUtc.Ticks, preloadedMd5);
+                    anyVerifiedThisRun = true;
+
+                    long updatedBytes = Interlocked.Add(ref downloadedBytes, expectedSize);
+                    int updatedCount = Interlocked.Increment(ref downloadedCount);
+                    ReportProgress(progressDelegate, updatedBytes, totalBytes, updatedCount, totalCount, 1, 2);
+                    return;
+                }
+
+                long partialBytes = GetValidPartialDownloadLength(item.FullPath, expectedSize);
+                if (partialBytes > 0)
+                {
+                    Interlocked.Add(ref downloadedBytes, partialBytes);
+                }
+
+                itemsToDownload.Add(item);
+            }).ConfigureAwait(false);
+
+            if (!itemsToDownload.IsEmpty)
             {
-                string tmpCopyPath = item.FullPath + ".pgrstage.tmp";
-                Directory.CreateDirectory(Path.GetDirectoryName(item.FullPath)!);
-                File.Copy(preloadedPath, tmpCopyPath, overwrite: true);
+                ReportProgressState(progressStateDelegate, InstallProgressState.Download);
+
+                nint throttleContext = SpeedLimiterService.CreateServiceContext();
                 try
                 {
-                    AtomicSwapBatchWithRollback([new SwapFileOperation(tmpCopyPath, item.FullPath)], OnBeforeSwapDestinationMove);
+                    async Task DownloadOneAsync(
+                        ValidatedResourceItem item,
+                        ConcurrentBag<(ValidatedResourceItem Item, Exception Error)> failures,
+                        CancellationToken ct)
+                    {
+                        long expectedSize = (long)Math.Min(item.Entry.Size, (ulong)long.MaxValue);
+                        string relativeUrl = ResolveEntryRelativeUrl(basePath, item.RelativeKey, item.Entry.FromFolder);
+
+                        try
+                        {
+                            await DownloadFileWithResumeAsync(
+                                cdnRoots,
+                                relativeUrl,
+                                item.FullPath,
+                                expectedSize,
+                                item.Entry.Md5,
+                                item.Entry.ChunkInfos,
+                                throttleContext,
+                                delta =>
+                                {
+                                    long updated = Interlocked.Add(ref downloadedBytes, delta);
+                                    long clamped = Math.Clamp(updated, 0L, totalBytes);
+                                    ReportProgress(progressDelegate, clamped, totalBytes, Volatile.Read(ref downloadedCount), totalCount, 2, 2);
+                                },
+                                ct).ConfigureAwait(false);
+
+                            var fi = new FileInfo(item.FullPath);
+                            string verifiedMd5 = !string.IsNullOrWhiteSpace(item.Entry.Md5)
+                                ? item.Entry.Md5.Trim().ToLowerInvariant()
+                                : await ComputeFileMd5HexAsync(item.FullPath, ct).ConfigureAwait(false);
+                            _hashCache.SetVerifiedMd5(item.RelativeKey, fi.Length, fi.LastWriteTimeUtc.Ticks, verifiedMd5);
+                            anyVerifiedThisRun = true;
+
+                            int updatedCount = Interlocked.Increment(ref downloadedCount);
+                            ReportProgress(progressDelegate, Math.Clamp(Volatile.Read(ref downloadedBytes), 0L, totalBytes), totalBytes, updatedCount, totalCount, 2, 2);
+                        }
+                        catch (OperationCanceledException) when (token.IsCancellationRequested)
+                        {
+                            throw;
+                        }
+                        catch (Exception ex) when (ex is HttpRequestException or IOException or InvalidDataException or UnauthorizedAccessException or OperationCanceledException)
+                        {
+                            failures.Add((item, ex));
+                        }
+                    }
+
+                    var firstPassFailures = new ConcurrentBag<(ValidatedResourceItem Item, Exception Error)>();
+                    await Parallel.ForEachAsync(
+                        itemsToDownload,
+                        parallelOptions,
+                        (item, ct) => new ValueTask(DownloadOneAsync(item, firstPassFailures, ct))).ConfigureAwait(false);
+
+                    if (!firstPassFailures.IsEmpty)
+                    {
+                        var retryItems = new List<ValidatedResourceItem>(firstPassFailures.Count);
+                        foreach ((ValidatedResourceItem failedItem, _) in firstPassFailures)
+                        {
+                            retryItems.Add(failedItem);
+                        }
+
+                        TryLogWarning("Retrying {0} failed resource download(s) after initial parallel pass.", retryItems.Count);
+                        var retryFailures = new ConcurrentBag<(ValidatedResourceItem Item, Exception Error)>();
+
+                        await Parallel.ForEachAsync(
+                            retryItems,
+                            parallelOptions,
+                            (item, ct) => new ValueTask(DownloadOneAsync(item, retryFailures, ct))).ConfigureAwait(false);
+
+                        foreach ((_, Exception finalError) in retryFailures)
+                        {
+                            ExceptionDispatchInfo.Capture(finalError).Throw();
+                        }
+                    }
                 }
                 finally
                 {
-                    DeleteFileIfExists(tmpCopyPath);
+                    SpeedLimiterService.FreeServiceContext(throttleContext);
                 }
-
-                var preloadedInfo = new FileInfo(item.FullPath);
-                string preloadedMd5 = !string.IsNullOrWhiteSpace(item.Entry.Md5)
-                    ? item.Entry.Md5.Trim().ToLowerInvariant()
-                    : await ComputeFileMd5HexAsync(item.FullPath, ct).ConfigureAwait(false);
-                _hashCache.SetVerifiedMd5(item.RelativeKey, preloadedInfo.Length, preloadedInfo.LastWriteTimeUtc.Ticks, preloadedMd5);
-
-                long updatedBytes = Interlocked.Add(ref downloadedBytes, expectedSize);
-                int updatedCount = Interlocked.Increment(ref downloadedCount);
-                ReportProgress(progressDelegate, updatedBytes, totalBytes, updatedCount, totalCount, 1, 2);
-                return;
             }
 
-            long partialBytes = GetValidPartialDownloadLength(item.FullPath, expectedSize);
-            if (partialBytes > 0)
+            if (removeStaleTrackedFiles)
             {
-                Interlocked.Add(ref downloadedBytes, partialBytes);
-            }
-
-            itemsToDownload.Add(item);
-        }).ConfigureAwait(false);
-
-        if (!itemsToDownload.IsEmpty)
-        {
-            ReportProgressState(progressStateDelegate, InstallProgressState.Download);
-
-            nint throttleContext = SpeedLimiterService.CreateServiceContext();
-            try
-            {
-                async Task DownloadOneAsync(
-                    ValidatedResourceItem item,
-                    ConcurrentBag<(ValidatedResourceItem Item, Exception Error)> failures,
-                    CancellationToken ct)
+                foreach (string trackedKey in _hashCache.GetAllTrackedKeys())
                 {
-                    long expectedSize = (long)Math.Min(item.Entry.Size, (ulong)long.MaxValue);
-                    string relativeUrl = ResolveEntryRelativeUrl(basePath, item.RelativeKey, item.Entry.FromFolder);
-
-                    try
+                    token.ThrowIfCancellationRequested();
+                    if (manifestKeys.ContainsKey(trackedKey))
                     {
-                        await DownloadFileWithResumeAsync(
-                            cdnRoots,
-                            relativeUrl,
-                            item.FullPath,
-                            expectedSize,
-                            item.Entry.Md5,
-                            item.Entry.ChunkInfos,
-                            throttleContext,
-                            delta =>
-                            {
-                                long updated = Interlocked.Add(ref downloadedBytes, delta);
-                                long clamped = Math.Clamp(updated, 0L, totalBytes);
-                                ReportProgress(progressDelegate, clamped, totalBytes, Volatile.Read(ref downloadedCount), totalCount, 2, 2);
-                            },
-                            ct).ConfigureAwait(false);
+                        continue;
+                    }
 
-                        var fi = new FileInfo(item.FullPath);
-                        string verifiedMd5 = !string.IsNullOrWhiteSpace(item.Entry.Md5)
-                            ? item.Entry.Md5.Trim().ToLowerInvariant()
-                            : await ComputeFileMd5HexAsync(item.FullPath, ct).ConfigureAwait(false);
-                        _hashCache.SetVerifiedMd5(item.RelativeKey, fi.Length, fi.LastWriteTimeUtc.Ticks, verifiedMd5);
+                    if (SafePathValidator.TryResolveSafePath(installDir, trackedKey, out string stalePath))
+                    {
+                        DeleteFileIfExists(stalePath);
+                        DeleteFileIfExists(stalePath + PartialDownloadExtension);
+                        PruneEmptyParentDirectories(stalePath, installDir);
+                    }
 
-                        int updatedCount = Interlocked.Increment(ref downloadedCount);
-                        ReportProgress(progressDelegate, Math.Clamp(Volatile.Read(ref downloadedBytes), 0L, totalBytes), totalBytes, updatedCount, totalCount, 2, 2);
-                    }
-                    catch (OperationCanceledException) when (token.IsCancellationRequested)
-                    {
-                        throw;
-                    }
-                    catch (Exception ex) when (ex is HttpRequestException or IOException or InvalidDataException or UnauthorizedAccessException or OperationCanceledException)
-                    {
-                        failures.Add((item, ex));
-                    }
+                    _hashCache.Remove(trackedKey);
+                    anyVerifiedThisRun = true;
                 }
-
-                var firstPassFailures = new ConcurrentBag<(ValidatedResourceItem Item, Exception Error)>();
-                await Parallel.ForEachAsync(
-                    itemsToDownload,
-                    parallelOptions,
-                    (item, ct) => new ValueTask(DownloadOneAsync(item, firstPassFailures, ct))).ConfigureAwait(false);
-
-                if (!firstPassFailures.IsEmpty)
-                {
-                    var retryItems = new List<ValidatedResourceItem>(firstPassFailures.Count);
-                    foreach ((ValidatedResourceItem failedItem, _) in firstPassFailures)
-                    {
-                        retryItems.Add(failedItem);
-                    }
-
-                    TryLogWarning("Retrying {0} failed resource download(s) after initial parallel pass.", retryItems.Count);
-                    var retryFailures = new ConcurrentBag<(ValidatedResourceItem Item, Exception Error)>();
-
-                    await Parallel.ForEachAsync(
-                        retryItems,
-                        parallelOptions,
-                        (item, ct) => new ValueTask(DownloadOneAsync(item, retryFailures, ct))).ConfigureAwait(false);
-
-                    foreach ((_, Exception finalError) in retryFailures)
-                    {
-                        ExceptionDispatchInfo.Capture(finalError).Throw();
-                    }
-                }
-            }
-            finally
-            {
-                SpeedLimiterService.FreeServiceContext(throttleContext);
             }
         }
-
-        if (removeStaleTrackedFiles)
+        finally
         {
-            foreach (string trackedKey in _hashCache.GetAllTrackedKeys())
+            if (anyVerifiedThisRun)
             {
-                token.ThrowIfCancellationRequested();
-                if (manifestKeys.ContainsKey(trackedKey))
-                {
-                    continue;
-                }
-
-                if (SafePathValidator.TryResolveSafePath(installDir, trackedKey, out string stalePath))
-                {
-                    DeleteFileIfExists(stalePath);
-                    DeleteFileIfExists(stalePath + PartialDownloadExtension);
-                    PruneEmptyParentDirectories(stalePath, installDir);
-                }
-
-                _hashCache.Remove(trackedKey);
+                _hashCache.Save();
             }
         }
 
         if (finalizeVersion)
         {
-            _hashCache.Save();
             FinalizeInstalledVersionConfig(installDir, isUpdate);
             ReportProgress(progressDelegate, totalBytes, totalBytes, totalCount, totalCount, 2, 2);
             ReportProgressState(progressStateDelegate, InstallProgressState.Completed);
@@ -761,6 +780,18 @@ internal partial class PgrGameInstaller : GameInstallerBase, IDisposable
         {
             _gameManager.SetCurrentGameVersion(in targetVersion);
             _gameManager.SaveConfig();
+        }
+
+        // Delete the active install marker only after launcherDownloadConfig.json and version are saved.
+        DeleteFileIfExists(Path.Combine(installDir, PgrGameManager.InstallingMarkerFileName));
+    }
+
+    private static void WriteInstallingMarker(string installDir)
+    {
+        string markerPath = Path.Combine(installDir, PgrGameManager.InstallingMarkerFileName);
+        if (!File.Exists(markerPath))
+        {
+            File.WriteAllText(markerPath, "installing");
         }
     }
 

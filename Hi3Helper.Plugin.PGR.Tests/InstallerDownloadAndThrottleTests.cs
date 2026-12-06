@@ -886,6 +886,167 @@ public sealed partial class InstallerDownloadAndThrottleTests : IDisposable
         Assert.Equal(4, final.TotalCountToDownload);
     }
 
+    [Fact]
+    public async Task PartialFreshInstall_DoesNotReportInstalledUntilCompleted_AndResumesCleanly()
+    {
+        byte[] exeBytes = CreateDeterministicBytes(12 * 1024, 11);
+        byte[] versionBytes = Encoding.UTF8.GetBytes("{package_version:4.9.1}");
+        byte[] largeAsset = CreateDeterministicBytes(32 * 1024, 22);
+
+        const string indexUrl = "https://cdn.example.invalid/launcher/game/G143/50015_TestToken123/index.json";
+        string indexJson = """
+            {
+              "default": {
+                "cdnList": [{ "url": "https://cdn.example.invalid/", "P": 1000, "K1": 1, "K2": 1 }],
+                "version": "4.9.0",
+                "resources": "launcher/game/G143/4.9.1/resource.json",
+                "resourcesBasePath": "launcher/game/G143/4.9.1/resources/",
+                "config": { "version": "4.9.0" }
+              }
+            }
+            """;
+
+        string resourceJson = $$"""
+            {
+              "resource": [
+                { "dest": "PGR.exe", "md5": "{{Md5Hex(exeBytes)}}", "size": {{exeBytes.Length}} },
+                { "dest": "version.json", "md5": "{{Md5Hex(versionBytes)}}", "size": {{versionBytes.Length}} },
+                { "dest": "PGR_Data/large.pak", "md5": "{{Md5Hex(largeAsset)}}", "size": {{largeAsset.Length}} }
+              ]
+            }
+            """;
+
+        using var cts = new CancellationTokenSource();
+        int exeRequests = 0;
+        int versionRequests = 0;
+        var smallFilesDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int smallCompleted = 0;
+
+        using var handler = new DelegatingMockHandler(async request =>
+        {
+            string url = request.RequestUri!.AbsoluteUri;
+            if (url == indexUrl)
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(indexJson, Encoding.UTF8, "application/json")
+                };
+            }
+
+            if (url.EndsWith("/resource.json", StringComparison.Ordinal))
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(resourceJson, Encoding.UTF8, "application/json")
+                };
+            }
+
+            if (url.EndsWith("/PGR.exe", StringComparison.Ordinal))
+            {
+                Interlocked.Increment(ref exeRequests);
+                if (Interlocked.Increment(ref smallCompleted) >= 2)
+                {
+                    smallFilesDone.TrySetResult();
+                }
+
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(exeBytes) };
+            }
+
+            if (url.EndsWith("/version.json", StringComparison.Ordinal))
+            {
+                Interlocked.Increment(ref versionRequests);
+                if (Interlocked.Increment(ref smallCompleted) >= 2)
+                {
+                    smallFilesDone.TrySetResult();
+                }
+
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(versionBytes) };
+            }
+
+            if (url.EndsWith("/large.pak", StringComparison.Ordinal))
+            {
+                if (!cts.IsCancellationRequested)
+                {
+                    await Task.WhenAny(smallFilesDone.Task, Task.Delay(500)).ConfigureAwait(false);
+                    cts.Cancel();
+                    cts.Token.ThrowIfCancellationRequested();
+                }
+
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(largeAsset) };
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        using var http = new HttpClient(handler);
+        var store = new PgrPluginSettingsStore(_settingsDir);
+
+        // Pass 1: PGR.exe + version.json complete, large.pak cancels before finishing.
+        using (var gm1 = new PgrGameManager(CreateMockRegion("https://cdn.example.invalid/"), store, http))
+        using (var installer1 = new PgrGameInstaller(gm1, http, _cacheDir))
+        {
+            gm1.SetGamePath(_gameDir);
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                installer1.StartInstallInternalAsync(null, null, cts.Token));
+        }
+
+        // Simulate Collapse restart / reload on the partial directory: PGR.exe + PGR_Data + version.json exist on disk,
+        // yet IsGameInstalled MUST remain false because install did not finish.
+        Directory.CreateDirectory(Path.Combine(_gameDir, "PGR_Data"));
+        using (var gmReloaded = new PgrGameManager(CreateMockRegion("https://cdn.example.invalid/"), store, http))
+        using (var installerReloaded = new PgrGameInstaller(gmReloaded, http, _cacheDir))
+        {
+            gmReloaded.SetGamePath(_gameDir);
+            gmReloaded.LoadConfig();
+
+            gmReloaded.IsGameInstalled(out bool isInstalledPartial);
+            gmReloaded.GetCurrentGameVersion(out GameVersion partialVersion);
+            Assert.False(isInstalledPartial);
+            Assert.Equal(GameVersion.Empty, partialVersion);
+            Assert.False(PgrGameManager.IsValidInstallDirectory(_gameDir));
+
+            // Remembered downloaded size reflects the completed files on disk.
+            long alreadyDownloaded = await installerReloaded.GetGameDownloadedSizeInternalAsync(GameInstallerKind.Install, CancellationToken.None);
+            Assert.Equal(exeBytes.Length + versionBytes.Length, alreadyDownloaded);
+
+            // Pass 2: resume finishes without re-downloading PGR.exe or version.json.
+            await installerReloaded.StartInstallInternalAsync(null, null, CancellationToken.None);
+
+            gmReloaded.IsGameInstalled(out bool isInstalledAfterComplete);
+            gmReloaded.GetCurrentGameVersion(out GameVersion finalVersion);
+            Assert.True(isInstalledAfterComplete);
+            Assert.Equal(new GameVersion("4.9.1"), finalVersion);
+            Assert.Equal(1, exeRequests);
+            Assert.Equal(1, versionRequests);
+            Assert.Equal(largeAsset, File.ReadAllBytes(Path.Combine(_gameDir, "PGR_Data", "large.pak")));
+        }
+    }
+
+    [Fact]
+    public void IsIncompleteInstallDirectory_DetectsPartialMarkerDownloadingStateAndRootPartials()
+    {
+        File.WriteAllBytes(Path.Combine(_gameDir, "PGR.exe"), [0x4D, 0x5A]);
+        Directory.CreateDirectory(Path.Combine(_gameDir, "PGR_Data"));
+        File.WriteAllText(Path.Combine(_gameDir, "version.json"), "{package_version:4.9.1}", Encoding.UTF8);
+
+        Assert.False(PgrGameManager.IsIncompleteInstallDirectory(_gameDir));
+
+        // Legacy partial install (has .pgrdl outside staging/patch temp and no finished launcherDownloadConfig.json)
+        string partialFile = Path.Combine(_gameDir, "PGR_Data", "chunk.pgrdl");
+        File.WriteAllBytes(partialFile, [1, 2, 3]);
+        Assert.True(PgrGameManager.IsIncompleteInstallDirectory(_gameDir));
+        File.Delete(partialFile);
+
+        // Explicit downloading state in launcherDownloadConfig.json
+        string dlConfig = Path.Combine(_gameDir, "launcherDownloadConfig.json");
+        File.WriteAllText(dlConfig, """{"version":"4.9.1","reUseVersion":"","state":"downloading","isPreDownload":false}""", Encoding.UTF8);
+        Assert.True(PgrGameManager.IsIncompleteInstallDirectory(_gameDir));
+
+        // Completed launcherDownloadConfig.json -> valid install
+        File.WriteAllText(dlConfig, """{"version":"4.9.1","reUseVersion":"4.9.1","state":"finish","isPreDownload":false}""", Encoding.UTF8);
+        Assert.False(PgrGameManager.IsIncompleteInstallDirectory(_gameDir));
+    }
+
     private sealed class DelegatingMockHandler(Func<HttpRequestMessage, Task<HttpResponseMessage>> responder) : HttpMessageHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)

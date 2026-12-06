@@ -24,6 +24,7 @@ namespace Hi3Helper.Plugin.PGR.Management;
 internal partial class PgrGameManager : GameManagerBase, IDisposable
 {
     private const string LauncherDownloadConfigFileName = "launcherDownloadConfig.json";
+    internal const string InstallingMarkerFileName = ".pgr_installing";
 
     private static readonly string[] RegistryMatchKeywords =
     [
@@ -113,7 +114,8 @@ internal partial class PgrGameManager : GameManagerBase, IDisposable
         !string.IsNullOrEmpty(CurrentGameInstallPath) &&
         File.Exists(Path.Combine(CurrentGameInstallPath, "PGR.exe")) &&
         Directory.Exists(Path.Combine(CurrentGameInstallPath, "PGR_Data")) &&
-        CurrentGameVersion != GameVersion.Empty;
+        CurrentGameVersion != GameVersion.Empty &&
+        !IsIncompleteInstallDirectory(CurrentGameInstallPath);
 
     protected override bool HasUpdate =>
         IsInstalled &&
@@ -201,7 +203,8 @@ internal partial class PgrGameManager : GameManagerBase, IDisposable
 
     public override void LoadConfig()
     {
-        if (string.IsNullOrWhiteSpace(CurrentGameInstallPath))
+        if (string.IsNullOrWhiteSpace(CurrentGameInstallPath) ||
+            IsIncompleteInstallDirectory(CurrentGameInstallPath))
         {
             CurrentGameVersion = GameVersion.Empty;
             return;
@@ -418,12 +421,96 @@ internal partial class PgrGameManager : GameManagerBase, IDisposable
         {
             return Directory.Exists(directoryPath) &&
                    File.Exists(Path.Combine(directoryPath, "PGR.exe")) &&
-                   Directory.Exists(Path.Combine(directoryPath, "PGR_Data"));
+                   Directory.Exists(Path.Combine(directoryPath, "PGR_Data")) &&
+                   !IsIncompleteInstallDirectory(directoryPath);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
         {
             return false;
         }
+    }
+
+    internal static bool IsIncompleteInstallDirectory(string? directoryPath)
+    {
+        if (string.IsNullOrWhiteSpace(directoryPath) || !Directory.Exists(directoryPath))
+        {
+            return false;
+        }
+
+        try
+        {
+            if (File.Exists(Path.Combine(directoryPath, InstallingMarkerFileName)))
+            {
+                return true;
+            }
+
+            string downloadConfigPath = Path.Combine(directoryPath, LauncherDownloadConfigFileName);
+            if (TryReadDownloadConfigState(downloadConfigPath, out string? configState))
+            {
+                return !string.IsNullOrWhiteSpace(configState) &&
+                       !string.Equals(configState, "finish", StringComparison.OrdinalIgnoreCase);
+            }
+
+            foreach (string partialFile in Directory.EnumerateFiles(directoryPath, "*.pgrdl", SearchOption.AllDirectories))
+            {
+                if (!IsStagingOrPatchTempFile(directoryPath, partialFile))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
+        {
+            return false;
+        }
+    }
+
+    private static bool TryReadDownloadConfigState(string configPath, out string? state)
+    {
+        state = null;
+        if (!File.Exists(configPath))
+        {
+            return false;
+        }
+
+        try
+        {
+            byte[] utf8 = File.ReadAllBytes(configPath);
+            ReadOnlySpan<byte> payload = utf8;
+            if (payload.StartsWith("\uFEFF"u8))
+            {
+                payload = payload[3..];
+            }
+
+            if (payload.IsEmpty)
+            {
+                return false;
+            }
+
+            KuroLauncherDownloadConfig? config = JsonSerializer.Deserialize(
+                payload,
+                PgrJsonContext.Default.KuroLauncherDownloadConfig);
+            if (config is null)
+            {
+                return false;
+            }
+
+            state = config.State?.Trim();
+            return true;
+        }
+        catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    private static bool IsStagingOrPatchTempFile(string installRoot, string fullFilePath)
+    {
+        string relative = Path.GetRelativePath(installRoot, fullFilePath);
+        return relative.StartsWith(".pgr_predownload", StringComparison.OrdinalIgnoreCase) ||
+               relative.StartsWith(".pgr_patch_tmp", StringComparison.OrdinalIgnoreCase);
     }
 
     private HttpClient GetLiveHttpClient()

@@ -74,8 +74,14 @@ internal static partial class PgrProcessTracker
             }
         }
 
+        string expectedProcessName = NormalizeProcessName(Path.GetFileName(normalizedExpectedPath));
+        if (string.IsNullOrEmpty(expectedProcessName))
+        {
+            return false;
+        }
+
         string normalizedProcessName = NormalizeProcessName(processName);
-        return string.Equals(normalizedProcessName, "PGR", StringComparison.OrdinalIgnoreCase);
+        return string.Equals(normalizedProcessName, expectedProcessName, StringComparison.OrdinalIgnoreCase);
     }
 
     public static string MergeLaunchArguments(string? collapseArguments, string? userCustomArguments)
@@ -101,9 +107,15 @@ internal static partial class PgrProcessTracker
         return $"{left} {right}";
     }
 
-    public static IReadOnlyList<Process> FindRunningPgrProcesses(string? installDirectory)
+    public static IReadOnlyList<Process> FindRunningPgrProcesses(string? installDirectory, string? executableName = null)
     {
         if (string.IsNullOrWhiteSpace(installDirectory))
+        {
+            return [];
+        }
+
+        string exeFileName = NormalizeExecutableFileName(executableName);
+        if (IsAceHelperProcessName(exeFileName))
         {
             return [];
         }
@@ -111,14 +123,14 @@ internal static partial class PgrProcessTracker
         string expectedExecutablePath;
         try
         {
-            expectedExecutablePath = Path.GetFullPath(Path.Combine(installDirectory.Trim(), "PGR.exe"));
+            expectedExecutablePath = Path.GetFullPath(Path.Combine(installDirectory.Trim(), exeFileName));
         }
         catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
         {
             return [];
         }
 
-        Process[] candidates = Process.GetProcessesByName("PGR");
+        Process[] candidates = Process.GetProcessesByName(NormalizeProcessName(exeFileName));
         var matched = new List<Process>();
 
         foreach (Process candidate in candidates)
@@ -151,6 +163,24 @@ internal static partial class PgrProcessTracker
         }
 
         return matched;
+    }
+
+    private static string NormalizeExecutableFileName(string? executableName)
+    {
+        if (string.IsNullOrWhiteSpace(executableName))
+        {
+            return "PGR.exe";
+        }
+
+        string fileName = Path.GetFileName(executableName.Trim());
+        if (string.IsNullOrWhiteSpace(fileName))
+        {
+            return "PGR.exe";
+        }
+
+        return fileName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
+            ? fileName
+            : $"{fileName}.exe";
     }
 
     private static string NormalizeProcessName(string processName)

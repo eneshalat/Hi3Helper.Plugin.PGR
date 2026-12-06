@@ -401,6 +401,18 @@ public sealed class SettingsAndExportsTests : IDisposable
     }
 
     [Fact]
+    public void PgrProcessTracker_MatchesGameExecutable_HonorsCustomExecutableNameAndRejectsAceHelpers()
+    {
+        string customExe = Path.Combine(_gameDir, "PGR_Custom.exe");
+
+        Assert.True(PgrProcessTracker.MatchesGameExecutable("PGR_Custom", null, customExe));
+        Assert.True(PgrProcessTracker.MatchesGameExecutable("pgr_custom.exe", customExe, customExe));
+        Assert.False(PgrProcessTracker.MatchesGameExecutable("PGR", null, customExe));
+        Assert.False(PgrProcessTracker.MatchesGameExecutable("ACE-Service64", null, Path.Combine(_gameDir, "ACE-Service64.exe")));
+        Assert.False(PgrProcessTracker.MatchesGameExecutable("SGuard64", null, customExe));
+    }
+
+    [Fact]
     public void PgrProcessTracker_MergeLaunchArguments_CombinesWithoutInjectingKrqlv()
     {
         Assert.Equal(string.Empty, PgrProcessTracker.MergeLaunchArguments(null, "   "));

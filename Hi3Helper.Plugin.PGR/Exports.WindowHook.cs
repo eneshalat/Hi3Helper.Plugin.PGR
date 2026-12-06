@@ -22,6 +22,7 @@ public partial class Exports
     private const uint SwpNoActivate = 0x0010;
     private const uint SwpFrameChanged = 0x0020;
 
+    // Intentionally style-only (WS_THICKFRAME | WS_MAXIMIZEBOX): width/height are ignored so Unity keeps owning window sizing.
     protected override (bool, Task<bool>) StartResizableWindowHookCoreAsync(
         GameManagerExtension.RunGameFromGameManagerContext context,
         string? executableName,
@@ -39,11 +40,14 @@ public partial class Exports
             return (true, Task.FromResult(false));
         }
 
-        return (true, MaintainResizableWindowStyleAsync(targetDir, token));
+        return (true, MaintainResizableWindowStyleAsync(targetDir, executableName, token));
     }
 
     [SupportedOSPlatform("windows")]
-    private static async Task<bool> MaintainResizableWindowStyleAsync(string installDir, CancellationToken token)
+    private static async Task<bool> MaintainResizableWindowStyleAsync(
+        string installDir,
+        string? executableName,
+        CancellationToken token)
     {
         LaunchTrackerState state = GetLaunchState(installDir);
         bool sawRunningProcess = false;
@@ -51,7 +55,7 @@ public partial class Exports
 
         while (!token.IsCancellationRequested)
         {
-            IReadOnlyList<Process> processes = PgrProcessTracker.FindRunningPgrProcesses(installDir);
+            IReadOnlyList<Process> processes = PgrProcessTracker.FindRunningPgrProcesses(installDir, executableName);
             try
             {
                 if (processes.Count > 0)

@@ -2,8 +2,6 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
-using System.Net.Http;
-using System.Runtime.ExceptionServices;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
@@ -92,90 +90,56 @@ internal partial class PgrGameInstaller
             nint throttleContext = SpeedLimiterService.CreateServiceContext();
             try
             {
-                async Task DownloadPreloadOneAsync(
-                    PreloadStageItem item,
-                    ConcurrentBag<(PreloadStageItem Item, Exception Error)> failures,
-                    CancellationToken ct)
+                async Task DownloadPreloadOneAsync(PreloadStageItem item, CancellationToken ct)
                 {
-                    try
+                    if (item.HasKnownSize)
                     {
-                        if (item.HasKnownSize)
-                        {
-                            await DownloadFileWithResumeAsync(
-                                plan.CdnRoots,
-                                item.RelativeUrl,
-                                item.StagedFullPath,
-                                item.ExpectedSize,
-                                item.ExpectedMd5,
-                                item.ChunkInfos,
-                                throttleContext,
-                                delta =>
-                                {
-                                    long updated = Math.Clamp(Interlocked.Add(ref downloadedBytes, delta), 0L, Math.Max(totalBytes, 1L));
-                                    ReportProgress(progressDelegate, updated, totalBytes, Volatile.Read(ref downloadedCount), totalCount, 2, 2);
-                                },
-                                ct).ConfigureAwait(false);
-                        }
-                        else
-                        {
-                            await DownloadUnlistedFileAsync(
-                                plan.CdnRoots,
-                                item.RelativeUrl,
-                                item.StagedFullPath,
-                                throttleContext,
-                                delta =>
-                                {
-                                    long updated = Math.Clamp(Interlocked.Add(ref downloadedBytes, delta), 0L, Math.Max(totalBytes, 1L));
-                                    ReportProgress(progressDelegate, updated, totalBytes, Volatile.Read(ref downloadedCount), totalCount, 2, 2);
-                                },
-                                ct).ConfigureAwait(false);
-                        }
+                        await DownloadFileWithResumeAsync(
+                            plan.CdnRoots,
+                            item.RelativeUrl,
+                            item.StagedFullPath,
+                            item.ExpectedSize,
+                            item.ExpectedMd5,
+                            item.ChunkInfos,
+                            throttleContext,
+                            delta =>
+                            {
+                                long updated = Math.Clamp(Interlocked.Add(ref downloadedBytes, delta), 0L, Math.Max(totalBytes, 1L));
+                                ReportProgress(progressDelegate, updated, totalBytes, Volatile.Read(ref downloadedCount), totalCount, 2, 2);
+                            },
+                            ct).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        await DownloadUnlistedFileAsync(
+                            plan.CdnRoots,
+                            item.RelativeUrl,
+                            item.StagedFullPath,
+                            throttleContext,
+                            delta =>
+                            {
+                                long updated = Math.Clamp(Interlocked.Add(ref downloadedBytes, delta), 0L, Math.Max(totalBytes, 1L));
+                                ReportProgress(progressDelegate, updated, totalBytes, Volatile.Read(ref downloadedCount), totalCount, 2, 2);
+                            },
+                            ct).ConfigureAwait(false);
+                    }
 
-                        int updatedCount = Interlocked.Increment(ref downloadedCount);
-                        ReportProgress(
-                            progressDelegate,
-                            Math.Clamp(Volatile.Read(ref downloadedBytes), 0L, Math.Max(totalBytes, 1L)),
-                            totalBytes,
-                            updatedCount,
-                            totalCount,
-                            2,
-                            2);
-                    }
-                    catch (OperationCanceledException) when (token.IsCancellationRequested)
-                    {
-                        throw;
-                    }
-                    catch (Exception ex) when (ex is HttpRequestException or IOException or InvalidDataException or UnauthorizedAccessException or OperationCanceledException)
-                    {
-                        failures.Add((item, ex));
-                    }
+                    int updatedCount = Interlocked.Increment(ref downloadedCount);
+                    ReportProgress(
+                        progressDelegate,
+                        Math.Clamp(Volatile.Read(ref downloadedBytes), 0L, Math.Max(totalBytes, 1L)),
+                        totalBytes,
+                        updatedCount,
+                        totalCount,
+                        2,
+                        2);
                 }
 
-                var firstFailures = new ConcurrentBag<(PreloadStageItem Item, Exception Error)>();
-                await Parallel.ForEachAsync(
+                await RunWithSingleRetryPassAsync(
                     itemsToDownload,
                     parallelOptions,
-                    (item, ct) => new ValueTask(DownloadPreloadOneAsync(item, firstFailures, ct))).ConfigureAwait(false);
-
-                if (!firstFailures.IsEmpty)
-                {
-                    var retryTargets = new List<PreloadStageItem>(firstFailures.Count);
-                    foreach ((PreloadStageItem failedItem, _) in firstFailures)
-                    {
-                        retryTargets.Add(failedItem);
-                    }
-
-                    var retryFailures = new ConcurrentBag<(PreloadStageItem Item, Exception Error)>();
-                    await Parallel.ForEachAsync(
-                        retryTargets,
-                        parallelOptions,
-                        (item, ct) => new ValueTask(DownloadPreloadOneAsync(item, retryFailures, ct))).ConfigureAwait(false);
-
-                    foreach ((_, Exception finalError) in retryFailures)
-                    {
-                        ExceptionDispatchInfo.Capture(finalError).Throw();
-                    }
-                }
+                    DownloadPreloadOneAsync,
+                    "preload download(s)").ConfigureAwait(false);
             }
             finally
             {

@@ -2,8 +2,6 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
-using System.Net.Http;
-using System.Runtime.ExceptionServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Hi3Helper.Plugin.Core.Management;
@@ -187,76 +185,42 @@ internal partial class PgrGameInstaller
                         CancellationToken = token
                     };
 
-                    async Task RepairOneAsync(
-                        ValidatedResourceItem item,
-                        ConcurrentBag<(ValidatedResourceItem Item, Exception Error)> failures,
-                        CancellationToken ct)
+                    async Task RepairOneAsync(ValidatedResourceItem item, CancellationToken ct)
                     {
                         long expectedSize = (long)Math.Min(item.Entry.Size, (ulong)long.MaxValue);
                         string relativeUrl = ResolveEntryRelativeUrl(basePath, item.RelativeKey, item.Entry.FromFolder);
 
-                        try
-                        {
-                            await DownloadFileWithResumeAsync(
-                                cdnRoots,
-                                relativeUrl,
-                                item.FullPath,
-                                expectedSize,
-                                item.Entry.Md5,
-                                item.Entry.ChunkInfos,
-                                throttleContext,
-                                delta =>
-                                {
-                                    long current = Math.Clamp(Interlocked.Add(ref repairedBytes, delta), 0L, repairTotalBytes);
-                                    ReportProgress(progressDelegate, current, repairTotalBytes, Volatile.Read(ref repairedCount), repairList.Count, 2, 2);
-                                },
-                                ct).ConfigureAwait(false);
+                        await DownloadFileWithResumeAsync(
+                            cdnRoots,
+                            relativeUrl,
+                            item.FullPath,
+                            expectedSize,
+                            item.Entry.Md5,
+                            item.Entry.ChunkInfos,
+                            throttleContext,
+                            delta =>
+                            {
+                                long current = Math.Clamp(Interlocked.Add(ref repairedBytes, delta), 0L, repairTotalBytes);
+                                ReportProgress(progressDelegate, current, repairTotalBytes, Volatile.Read(ref repairedCount), repairList.Count, 2, 2);
+                            },
+                            ct).ConfigureAwait(false);
 
-                            var repairedInfo = new FileInfo(item.FullPath);
-                            string verifiedMd5 = !string.IsNullOrWhiteSpace(item.Entry.Md5)
-                                ? item.Entry.Md5.Trim().ToLowerInvariant()
-                                : await ComputeFileMd5HexAsync(item.FullPath, ct).ConfigureAwait(false);
+                        var repairedInfo = new FileInfo(item.FullPath);
+                        string verifiedMd5 = !string.IsNullOrWhiteSpace(item.Entry.Md5)
+                            ? item.Entry.Md5.Trim().ToLowerInvariant()
+                            : await ComputeFileMd5HexAsync(item.FullPath, ct).ConfigureAwait(false);
 
-                            _hashCache.SetVerifiedMd5(item.RelativeKey, repairedInfo.Length, repairedInfo.LastWriteTimeUtc.Ticks, verifiedMd5);
-                            int updatedCount = Interlocked.Increment(ref repairedCount);
-                            Interlocked.Increment(ref repairedFiles);
-                            ReportProgress(progressDelegate, Math.Clamp(Volatile.Read(ref repairedBytes), 0L, repairTotalBytes), repairTotalBytes, updatedCount, repairList.Count, 2, 2);
-                        }
-                        catch (OperationCanceledException) when (token.IsCancellationRequested)
-                        {
-                            throw;
-                        }
-                        catch (Exception ex) when (ex is HttpRequestException or IOException or InvalidDataException or UnauthorizedAccessException or OperationCanceledException)
-                        {
-                            failures.Add((item, ex));
-                        }
+                        _hashCache.SetVerifiedMd5(item.RelativeKey, repairedInfo.Length, repairedInfo.LastWriteTimeUtc.Ticks, verifiedMd5);
+                        int updatedCount = Interlocked.Increment(ref repairedCount);
+                        Interlocked.Increment(ref repairedFiles);
+                        ReportProgress(progressDelegate, Math.Clamp(Volatile.Read(ref repairedBytes), 0L, repairTotalBytes), repairTotalBytes, updatedCount, repairList.Count, 2, 2);
                     }
 
-                    var firstFailures = new ConcurrentBag<(ValidatedResourceItem Item, Exception Error)>();
-                    await Parallel.ForEachAsync(
+                    await RunWithSingleRetryPassAsync(
                         repairList,
                         repairParallelOptions,
-                        (item, ct) => new ValueTask(RepairOneAsync(item, firstFailures, ct))).ConfigureAwait(false);
-
-                    if (!firstFailures.IsEmpty)
-                    {
-                        var retryTargets = new List<ValidatedResourceItem>(firstFailures.Count);
-                        foreach ((ValidatedResourceItem failedItem, _) in firstFailures)
-                        {
-                            retryTargets.Add(failedItem);
-                        }
-
-                        var retryFailures = new ConcurrentBag<(ValidatedResourceItem Item, Exception Error)>();
-                        await Parallel.ForEachAsync(
-                            retryTargets,
-                            repairParallelOptions,
-                            (item, ct) => new ValueTask(RepairOneAsync(item, retryFailures, ct))).ConfigureAwait(false);
-
-                        foreach ((_, Exception finalError) in retryFailures)
-                        {
-                            ExceptionDispatchInfo.Capture(finalError).Throw();
-                        }
-                    }
+                        RepairOneAsync,
+                        "repair download(s)").ConfigureAwait(false);
                 }
                 finally
                 {

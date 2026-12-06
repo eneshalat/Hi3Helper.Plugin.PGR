@@ -1437,6 +1437,218 @@ public sealed class KrDiffPatchAndFallbackTests : IDisposable
         Assert.True(preloadedDownloaded <= expectedUpdateSize);
     }
 
+    [Fact]
+    public async Task StartUpdate_CancelledMidPatch_PreservesPatchTempReportsDownloadedSizeAndResumesWithoutRedownloading()
+    {
+        await using var server = new MockKuroServer();
+
+        byte[] oldExe = CreateDeterministicBytes(16 * 1024, 1);
+        byte[] newExe = new byte[20 * 1024];
+        Array.Copy(oldExe, 0, newExe, 0, 4096);
+        CreateDeterministicBytes(16 * 1024, 2).CopyTo(newExe.AsSpan(4096));
+
+        byte[] singleDiffBytes = SyntheticHdiffBuilder.BuildHdiff13Zstd(oldExe, newExe, copyLength: 4096);
+        byte[] directVersionBytes = Encoding.UTF8.GetBytes("{package_version:4.10.0}");
+
+        SeedInstalledGame("4.9.0", new Dictionary<string, byte[]>
+        {
+            ["PGR.exe"] = oldExe
+        });
+
+        string indexJson = $$"""
+            {
+              "default": {
+                "cdnList": [{ "url": "{{server.BaseUri}}", "P": 1000 }],
+                "version": "4.10.0",
+                "resources": "launcher/game/G143/4.10.0/resource.json",
+                "resourcesBasePath": "launcher/game/G143/4.10.0/resources/",
+                "config": {
+                  "version": "4.10.0",
+                  "patchConfig": [
+                    {
+                      "version": "4.9.0",
+                      "indexFile": "launcher/game/G143/patch_4.9_4.10/patchIndex.json",
+                      "baseUrl": "launcher/game/G143/patch_4.9_4.10/files/",
+                      "size": {{singleDiffBytes.Length + directVersionBytes.Length}}
+                    }
+                  ]
+                }
+              }
+            }
+            """;
+
+        string patchIndexJson = $$"""
+            {
+              "resource": [
+                { "dest": "exe.krdiff", "md5": "{{Md5Hex(singleDiffBytes)}}", "size": {{singleDiffBytes.Length}} },
+                { "dest": "version.json", "md5": "{{Md5Hex(directVersionBytes)}}", "size": {{directVersionBytes.Length}}, "fromFolder": "launcher/game/G143/4.10.0/override/" }
+              ],
+              "groupInfos": [
+                {
+                  "dest": "exe.krdiff",
+                  "srcFiles": [ { "dest": "PGR.exe", "md5": "{{Md5Hex(oldExe)}}", "size": {{oldExe.Length}} } ],
+                  "dstFiles": [ { "dest": "PGR.exe", "md5": "{{Md5Hex(newExe)}}", "size": {{newExe.Length}} } ]
+                }
+              ]
+            }
+            """;
+
+        using var cts = new CancellationTokenSource();
+        int cancelOnce = 0;
+
+        server.MapJson("/launcher/game/G143/50015_TestToken123/index.json", indexJson);
+        server.MapJson("/launcher/game/G143/patch_4.9_4.10/patchIndex.json", patchIndexJson);
+        server.MapBytes("/launcher/game/G143/patch_4.9_4.10/files/exe.krdiff", singleDiffBytes);
+        server.MapHandler("/launcher/game/G143/4.10.0/override/version.json", async ctx =>
+        {
+            if (Interlocked.Exchange(ref cancelOnce, 1) == 0)
+            {
+                cts.Cancel();
+                await Task.Delay(50).ConfigureAwait(false);
+                ctx.Response.StatusCode = (int)HttpStatusCode.ServiceUnavailable;
+                return;
+            }
+
+            ctx.Response.StatusCode = (int)HttpStatusCode.OK;
+            ctx.Response.ContentLength64 = directVersionBytes.LongLength;
+            await ctx.Response.OutputStream.WriteAsync(directVersionBytes).ConfigureAwait(false);
+        });
+
+        using HttpClient http = CreateNoAutoDecompressHttpClient();
+        var store = new PgrPluginSettingsStore(_settingsDir);
+        using var gm = new PgrGameManager(CreateMockRegion(server.BaseUri.ToString()), store, http);
+        gm.SetGamePath(_gameDir);
+
+        using var installer = new PgrGameInstaller(gm, http, _cacheDir);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            installer.StartUpdateInternalAsync(null, null, cts.Token));
+
+        string patchTempDir = Path.Combine(_gameDir, ".pgr_patch_tmp");
+        string stagedDiffPath = Path.Combine(patchTempDir, "downloads", "exe.krdiff");
+        string patchStatePath = Path.Combine(patchTempDir, ".patch-state.txt");
+
+        Assert.True(File.Exists(stagedDiffPath));
+        Assert.True(File.Exists(patchStatePath));
+        Assert.Equal("4.9.0|4.10.0|launcher/game/G143/patch_4.9_4.10/patchIndex.json", File.ReadAllText(patchStatePath).Trim());
+        Assert.Equal(1, server.GetRequestCount("/launcher/game/G143/patch_4.9_4.10/files/exe.krdiff"));
+
+        long downloadedDuringResume = await installer.GetGameDownloadedSizeInternalAsync(GameInstallerKind.Update, CancellationToken.None);
+        Assert.Equal(singleDiffBytes.Length, downloadedDuringResume);
+
+        await installer.StartUpdateInternalAsync(null, null, CancellationToken.None);
+
+        Assert.Equal(1, server.GetRequestCount("/launcher/game/G143/patch_4.9_4.10/files/exe.krdiff"));
+        Assert.Equal(newExe, File.ReadAllBytes(Path.Combine(_gameDir, "PGR.exe")));
+        Assert.Equal(directVersionBytes, File.ReadAllBytes(Path.Combine(_gameDir, "version.json")));
+        Assert.False(Directory.Exists(patchTempDir));
+    }
+
+    [Fact]
+    public async Task StartUpdate_WhenPatchTargetChanges_WipesStalePatchTempAndIgnoresStaleDownloadedSize()
+    {
+        await using var server = new MockKuroServer();
+
+        byte[] oldExe = CreateDeterministicBytes(16 * 1024, 3);
+        byte[] newExe411 = new byte[20 * 1024];
+        Array.Copy(oldExe, 0, newExe411, 0, 4096);
+        new Random(411).NextBytes(newExe411.AsSpan(4096));
+
+        byte[] diffBytes411 = SyntheticHdiffBuilder.BuildHdiff13Zstd(oldExe, newExe411, copyLength: 4096);
+        Assert.True(diffBytes411.Length > 2048);
+        byte[] versionBytes411 = Encoding.UTF8.GetBytes("{package_version:4.11.0}");
+
+        SeedInstalledGame("4.9.0", new Dictionary<string, byte[]>
+        {
+            ["PGR.exe"] = oldExe
+        });
+
+        string patchTempDir = Path.Combine(_gameDir, ".pgr_patch_tmp");
+        string dlDir = Path.Combine(patchTempDir, "downloads");
+        Directory.CreateDirectory(dlDir);
+        File.WriteAllText(
+            Path.Combine(patchTempDir, ".patch-state.txt"),
+            "4.9.0|4.10.0|launcher/game/G143/patch_4.9_4.10/patchIndex.json");
+        File.WriteAllBytes(Path.Combine(dlDir, "exe.krdiff.pgrdl"), CreateDeterministicBytes(1024, 77));
+
+        string indexJson = $$"""
+            {
+              "default": {
+                "cdnList": [{ "url": "{{server.BaseUri}}", "P": 1000 }],
+                "version": "4.11.0",
+                "resources": "launcher/game/G143/4.11.0/resource.json",
+                "resourcesBasePath": "launcher/game/G143/4.11.0/resources/",
+                "config": {
+                  "version": "4.11.0",
+                  "patchConfig": [
+                    {
+                      "version": "4.9.0",
+                      "indexFile": "launcher/game/G143/patch_4.9_4.11/patchIndex.json",
+                      "baseUrl": "launcher/game/G143/patch_4.9_4.11/files/",
+                      "size": {{diffBytes411.Length + versionBytes411.Length}}
+                    }
+                  ]
+                }
+              }
+            }
+            """;
+
+        string patchIndexJson = $$"""
+            {
+              "resource": [
+                { "dest": "exe.krdiff", "md5": "{{Md5Hex(diffBytes411)}}", "size": {{diffBytes411.Length}} },
+                { "dest": "version.json", "md5": "{{Md5Hex(versionBytes411)}}", "size": {{versionBytes411.Length}} }
+              ],
+              "groupInfos": [
+                {
+                  "dest": "exe.krdiff",
+                  "srcFiles": [ { "dest": "PGR.exe", "md5": "{{Md5Hex(oldExe)}}", "size": {{oldExe.Length}} } ],
+                  "dstFiles": [ { "dest": "PGR.exe", "md5": "{{Md5Hex(newExe411)}}", "size": {{newExe411.Length}} } ]
+                }
+              ]
+            }
+            """;
+
+        bool sawRangeHeader = false;
+        server.MapJson("/launcher/game/G143/50015_TestToken123/index.json", indexJson);
+        server.MapJson("/launcher/game/G143/patch_4.9_4.11/patchIndex.json", patchIndexJson);
+        server.MapHandler("/launcher/game/G143/patch_4.9_4.11/files/exe.krdiff", async ctx =>
+        {
+            if (!string.IsNullOrEmpty(ctx.Request.Headers["Range"]))
+            {
+                sawRangeHeader = true;
+            }
+
+            ctx.Response.StatusCode = (int)HttpStatusCode.OK;
+            ctx.Response.ContentLength64 = diffBytes411.LongLength;
+            await ctx.Response.OutputStream.WriteAsync(diffBytes411).ConfigureAwait(false);
+        });
+        server.MapBytes("/launcher/game/G143/patch_4.9_4.11/files/version.json", versionBytes411);
+
+        using HttpClient http = CreateNoAutoDecompressHttpClient();
+        var store = new PgrPluginSettingsStore(_settingsDir);
+        using var gm = new PgrGameManager(CreateMockRegion(server.BaseUri.ToString()), store, http);
+        gm.SetGamePath(_gameDir);
+
+        using var installer = new PgrGameInstaller(gm, http, _cacheDir);
+
+        long staleIgnoredDownloaded = await installer.GetGameDownloadedSizeInternalAsync(GameInstallerKind.Update, CancellationToken.None);
+        Assert.Equal(0L, staleIgnoredDownloaded);
+
+        await installer.StartUpdateInternalAsync(null, null, CancellationToken.None);
+
+        Assert.False(sawRangeHeader);
+        Assert.Equal(newExe411, File.ReadAllBytes(Path.Combine(_gameDir, "PGR.exe")));
+        Assert.Equal(versionBytes411, File.ReadAllBytes(Path.Combine(_gameDir, "version.json")));
+        Assert.False(Directory.Exists(patchTempDir));
+
+        KuroLauncherDownloadConfig? cfg = JsonSerializer.Deserialize(
+            File.ReadAllBytes(Path.Combine(_gameDir, "launcherDownloadConfig.json")),
+            PgrJsonContext.Default.KuroLauncherDownloadConfig);
+        Assert.NotNull(cfg);
+        Assert.Equal("4.11.0", cfg!.Version);
+    }
+
     private static class SyntheticHdiffBuilder
     {
         public static byte[] BuildHdiff13Zstd(byte[] oldBytes, byte[] newBytes, int copyLength)

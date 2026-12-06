@@ -16,8 +16,12 @@ namespace Hi3Helper.Plugin.PGR.Management;
 internal partial class PgrGameInstaller
 {
     private const string PatchTempDirectoryName = ".pgr_patch_tmp";
+    private const string PatchStateMarkerFileName = ".patch-state.txt";
     private const string PreloadDirectoryName = ".pgr_predownload";
     private const string PatchBackupExtension = ".pgrbak";
+
+    private sealed class PatchSecurityViolationException(string message, Exception? innerException = null)
+        : Exception(message, innerException);
 
     internal readonly record struct SwapFileOperation(string StagedPath, string DestinationPath);
 
@@ -31,7 +35,7 @@ internal partial class PgrGameInstaller
         EnsureActive();
 
         string installDir = EnsureAndGetGamePath();
-        progressStateDelegate?.Invoke(InstallProgressState.Preparing);
+        ReportProgressState(progressStateDelegate, InstallProgressState.Preparing);
 
         await InitAsync(token).ConfigureAwait(false);
         _gameManager.LoadConfig();
@@ -63,6 +67,7 @@ internal partial class PgrGameInstaller
                 progressStateDelegate,
                 token).ConfigureAwait(false);
 
+            CleanupDirectoryIfExists(Path.Combine(installDir, PatchTempDirectoryName));
             CleanupDirectoryIfExists(preloadDir);
             return;
         }
@@ -95,6 +100,7 @@ internal partial class PgrGameInstaller
                 progressStateDelegate,
                 token).ConfigureAwait(false);
 
+            CleanupDirectoryIfExists(Path.Combine(installDir, PatchTempDirectoryName));
             CleanupDirectoryIfExists(preloadDir);
             return;
         }
@@ -106,8 +112,8 @@ internal partial class PgrGameInstaller
         ValidatedPatchPlan plan = ValidatePatchIndexPaths(installDir, patchDownloadDir, patchIndex);
 
         Directory.CreateDirectory(installDir);
-        CleanupDirectoryIfExists(patchTempDir);
-        Directory.CreateDirectory(patchDownloadDir);
+        string expectedPatchTag = BuildPatchStateTag(currentVersion, targetVersionDir, patchConfig.IndexFile);
+        PreparePatchTempDirectory(patchTempDir, patchDownloadDir, expectedPatchTag);
 
         try
         {
@@ -123,11 +129,13 @@ internal partial class PgrGameInstaller
                 progressStateDelegate,
                 token).ConfigureAwait(false);
         }
-        finally
+        catch (PatchSecurityViolationException ex)
         {
             CleanupDirectoryIfExists(patchTempDir);
+            throw new InvalidDataException(ex.Message, ex);
         }
 
+        CleanupDirectoryIfExists(patchTempDir);
         CleanupDirectoryIfExists(preloadDir);
     }
 
@@ -271,7 +279,7 @@ internal partial class PgrGameInstaller
         nint throttleContext = SpeedLimiterService.CreateServiceContext();
         try
         {
-            progressStateDelegate?.Invoke(InstallProgressState.Download);
+            ReportProgressState(progressStateDelegate, InstallProgressState.Download);
 
             // 1. Apply groupInfos (KrDiff / HDiff13 / Kuro HDiff19)
             for (int groupIndex = 0; groupIndex < plan.Groups.Count; groupIndex++)
@@ -304,9 +312,9 @@ internal partial class PgrGameInstaller
                 {
                     throw;
                 }
-                catch (InvalidDataException) when (isGroupSecurityFailure)
+                catch (InvalidDataException ex) when (isGroupSecurityFailure)
                 {
-                    throw;
+                    throw new PatchSecurityViolationException(ex.Message, ex);
                 }
                 catch (Exception ex) when (ex is HttpRequestException or IOException or InvalidDataException or InvalidOperationException or NotSupportedException or UnauthorizedAccessException or AggregateException)
                 {
@@ -366,9 +374,13 @@ internal partial class PgrGameInstaller
                 {
                     throw;
                 }
-                catch (InvalidDataException) when (isSecurityFailure)
+                catch (PatchSecurityViolationException)
                 {
                     throw;
+                }
+                catch (InvalidDataException ex) when (isSecurityFailure)
+                {
+                    throw new PatchSecurityViolationException(ex.Message, ex);
                 }
                 catch (Exception ex) when (ex is HttpRequestException or IOException or InvalidDataException or UnauthorizedAccessException)
                 {
@@ -477,7 +489,7 @@ internal partial class PgrGameInstaller
         FinalizeInstalledVersionConfig(installDir, isUpdate: true);
 
         ReportProgress(progressDelegate, Math.Max(totalBytes, 1L), Math.Max(totalBytes, 1L), Math.Max(totalCount, 1), Math.Max(totalCount, 1), 2, 2);
-        progressStateDelegate?.Invoke(InstallProgressState.Completed);
+        ReportProgressState(progressStateDelegate, InstallProgressState.Completed);
 
         void ReportPatchDelta(long delta)
         {
@@ -514,6 +526,16 @@ internal partial class PgrGameInstaller
         string? fromFolder = diffResource?.Entry.FromFolder;
         KuroChunkInfo[]? chunkInfos = diffResource?.Entry.ChunkInfos;
 
+        if (await AreGroupDestinationsValidAsync(group, token).ConfigureAwait(false))
+        {
+            if (diffExpectedSize > 0)
+            {
+                onBytesDelta(diffExpectedSize);
+            }
+
+            return true;
+        }
+
         string stagedDiffPath = SafePathValidator.ResolveSafePath(patchDownloadDir, group.DiffRelativeKey);
         string? preloadedDiff = await TryGetValidPreloadedFileAsync(
             preloadDir,
@@ -525,6 +547,14 @@ internal partial class PgrGameInstaller
         if (preloadedDiff is not null)
         {
             stagedDiffPath = preloadedDiff;
+            if (diffExpectedSize > 0)
+            {
+                onBytesDelta(diffExpectedSize);
+            }
+        }
+        else if (diffResource is not null &&
+                 await VerifyDownloadedFileAsync(stagedDiffPath, diffExpectedSize, diffExpectedMd5, chunkInfos, token).ConfigureAwait(false))
+        {
             if (diffExpectedSize > 0)
             {
                 onBytesDelta(diffExpectedSize);
@@ -710,6 +740,13 @@ internal partial class PgrGameInstaller
                 onBytesDelta(expectedSize);
             }
         }
+        else if (await VerifyDownloadedFileAsync(stagedZipPath, expectedSize, zipRes.Entry.Md5, zipRes.Entry.ChunkInfos, token).ConfigureAwait(false))
+        {
+            if (expectedSize > 0)
+            {
+                onBytesDelta(expectedSize);
+            }
+        }
         else
         {
             string relativeUrl = ResolveEntryRelativeUrl(patchBaseUrl, zipRes.RelativeKey, zipRes.Entry.FromFolder);
@@ -745,7 +782,7 @@ internal partial class PgrGameInstaller
                 !SafePathValidator.TryResolveSafePath(installDir, entry.FullName, out string installDestPath))
             {
                 markSecurityFailure();
-                throw new InvalidDataException($"Archive '{zipRes.RelativeKey}' contains unsafe entry path '{entry.FullName}'.");
+                throw new PatchSecurityViolationException($"Archive '{zipRes.RelativeKey}' contains unsafe entry path '{entry.FullName}'.");
             }
 
             string normalizedKey = SafePathValidator.NormalizeRelativeKey(entry.FullName);
@@ -813,6 +850,13 @@ internal partial class PgrGameInstaller
         if (preloadedFile is not null)
         {
             File.Copy(preloadedFile, stagedPath, overwrite: true);
+            if (expectedSize > 0)
+            {
+                onBytesDelta(expectedSize);
+            }
+        }
+        else if (await VerifyDownloadedFileAsync(stagedPath, expectedSize, directRes.Entry.Md5, directRes.Entry.ChunkInfos, token).ConfigureAwait(false))
+        {
             if (expectedSize > 0)
             {
                 onBytesDelta(expectedSize);
@@ -1172,6 +1216,95 @@ internal partial class PgrGameInstaller
         path.EndsWith(".krdiff", StringComparison.OrdinalIgnoreCase) ||
         path.EndsWith(".hdiff", StringComparison.OrdinalIgnoreCase) ||
         path.EndsWith(".hp", StringComparison.OrdinalIgnoreCase);
+
+    private static string BuildPatchStateTag(
+        GameVersion currentVersion,
+        string? targetVersionDir,
+        string patchIndexRelativePath)
+    {
+        string source = currentVersion != GameVersion.Empty
+            ? PgrVersionComparer.ToNormalizedString(currentVersion)
+            : string.Empty;
+        string target = targetVersionDir ?? string.Empty;
+        string indexPath = patchIndexRelativePath.Trim().Replace('\\', '/');
+        return $"{source}|{target}|{indexPath}";
+    }
+
+    private static bool TryReadPatchStateTag(string patchTempDir, out string? existingTag)
+    {
+        string patchStatePath = Path.Combine(patchTempDir, PatchStateMarkerFileName);
+        if (!File.Exists(patchStatePath))
+        {
+            existingTag = null;
+            return false;
+        }
+
+        try
+        {
+            existingTag = File.ReadAllText(patchStatePath).Trim();
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            PgrLog.Warn(ex, "Failed to read patch state marker '{0}'.", patchStatePath);
+            existingTag = string.Empty;
+            return true;
+        }
+    }
+
+    private static void PreparePatchTempDirectory(
+        string patchTempDir,
+        string patchDownloadDir,
+        string expectedPatchTag)
+    {
+        if (Directory.Exists(patchTempDir) &&
+            TryReadPatchStateTag(patchTempDir, out string? existingTag) &&
+            string.Equals(existingTag, expectedPatchTag, StringComparison.Ordinal))
+        {
+            foreach (string subDir in Directory.EnumerateDirectories(patchTempDir))
+            {
+                string dirName = Path.GetFileName(subDir);
+                if (dirName.StartsWith("group_", StringComparison.OrdinalIgnoreCase) ||
+                    dirName.StartsWith("krzip_", StringComparison.OrdinalIgnoreCase))
+                {
+                    CleanupDirectoryIfExists(subDir);
+                }
+            }
+
+            Directory.CreateDirectory(patchDownloadDir);
+            return;
+        }
+
+        CleanupDirectoryIfExists(patchTempDir);
+        Directory.CreateDirectory(patchDownloadDir);
+        File.WriteAllText(Path.Combine(patchTempDir, PatchStateMarkerFileName), expectedPatchTag);
+    }
+
+    private async Task<bool> AreGroupDestinationsValidAsync(
+        ValidatedPatchGroup group,
+        CancellationToken token)
+    {
+        if (group.DstFiles.Count == 0)
+        {
+            return false;
+        }
+
+        foreach (ValidatedPatchFileRef dst in group.DstFiles)
+        {
+            if (string.IsNullOrWhiteSpace(dst.Md5))
+            {
+                return false;
+            }
+
+            long expectedDstSize = (long)Math.Min(dst.Size, (ulong)long.MaxValue);
+            if (!await IsExistingFileValidAsync(dst.RelativeKey, dst.FullPath, expectedDstSize, dst.Md5, token).ConfigureAwait(false))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
 
     private static void CleanupDirectoryIfExists(string? directoryPath)
     {

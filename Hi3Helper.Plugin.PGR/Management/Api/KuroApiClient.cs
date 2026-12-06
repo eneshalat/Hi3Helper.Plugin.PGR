@@ -14,7 +14,7 @@ using System.Threading.Tasks;
 using Hi3Helper.Plugin.Core;
 using Hi3Helper.Plugin.PGR.Management.PresetConfig;
 using Hi3Helper.Plugin.PGR.Management.Settings;
-using Microsoft.Extensions.Logging;
+using Hi3Helper.Plugin.PGR.Utils;
 
 namespace Hi3Helper.Plugin.PGR.Management.Api;
 
@@ -509,7 +509,7 @@ internal sealed class KuroApiClient
             }
             catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException or JsonException or InvalidDataException)
             {
-                TryLogWarning(ex, "Optional discovery endpoint request failed for '{0}'.", url);
+                PgrLog.Warn(ex, "Optional discovery endpoint request failed for '{0}'.", url);
             }
         }
 
@@ -553,16 +553,5 @@ internal sealed class KuroApiClient
         int inspectLen = Math.Min(payload.Length, 2048);
         string text = Encoding.UTF8.GetString(payload, 0, inspectLen);
         return text.Contains(OssNoSuchKeyMarker, StringComparison.OrdinalIgnoreCase);
-    }
-
-    private static void TryLogWarning(Exception exception, string message, params object?[] args)
-    {
-        try
-        {
-            SharedStatic.InstanceLogger?.LogWarning(exception, message, args);
-        }
-        catch
-        {
-        }
     }
 }

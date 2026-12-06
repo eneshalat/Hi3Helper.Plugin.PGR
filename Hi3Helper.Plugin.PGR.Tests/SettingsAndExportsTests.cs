@@ -4,7 +4,13 @@ using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
+using System.Net.Security;
+using System.Net.Sockets;
 using System.Runtime.InteropServices;
+using System.Security.Authentication;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Hi3Helper.Plugin.Core;
@@ -25,6 +31,7 @@ using Xunit;
 
 namespace Hi3Helper.Plugin.PGR.Tests;
 
+[Collection("PluginInstallerStaticCallbacks")]
 public sealed class SettingsAndExportsTests : IDisposable
 {
     private readonly string _tempDir;
@@ -395,6 +402,18 @@ public sealed class SettingsAndExportsTests : IDisposable
     }
 
     [Fact]
+    public void PgrProcessTracker_MatchesGameExecutable_HonorsCustomExecutableNameAndRejectsAceHelpers()
+    {
+        string customExe = Path.Combine(_gameDir, "PGR_Custom.exe");
+
+        Assert.True(PgrProcessTracker.MatchesGameExecutable("PGR_Custom", null, customExe));
+        Assert.True(PgrProcessTracker.MatchesGameExecutable("pgr_custom.exe", customExe, customExe));
+        Assert.False(PgrProcessTracker.MatchesGameExecutable("PGR", null, customExe));
+        Assert.False(PgrProcessTracker.MatchesGameExecutable("ACE-Service64", null, Path.Combine(_gameDir, "ACE-Service64.exe")));
+        Assert.False(PgrProcessTracker.MatchesGameExecutable("SGuard64", null, customExe));
+    }
+
+    [Fact]
     public void PgrProcessTracker_MergeLaunchArguments_CombinesWithoutInjectingKrqlv()
     {
         Assert.Equal(string.Empty, PgrProcessTracker.MergeLaunchArguments(null, "   "));
@@ -518,10 +537,11 @@ public sealed class SettingsAndExportsTests : IDisposable
         {
             void* versionDelegate = null;
             Assert.Equal(0, tryGetExport(versionNamePtr, &versionDelegate));
-            var getPluginVersion = (delegate* unmanaged[Cdecl]<GameVersion*>)versionDelegate;
-            GameVersion* versionPtr = getPluginVersion();
-            Assert.True(versionPtr != null);
-            Assert.Equal(new GameVersion(0, 1, 0, 0), *versionPtr);
+            Assert.True(versionDelegate != null);
+            // Hi3Helper.Plugin.Core 0.1.7 SharedStatic..cctor leaves GetUnknownPointerDelegate unrooted under JIT GC;
+            // unmanaged invocation of GetPluginVersion is verified against the NativeAOT DLL in NativeAotExportVerificationTests.
+            Assert.Equal(new Version(0, 1, 0, 0), typeof(PgrPlugin).Assembly.GetName().Version);
+            Assert.Equal(new GameVersion(0, 1, 7, 0), SharedStatic.LibraryStandardVersion);
         }
     }
 
@@ -780,5 +800,80 @@ public sealed class SettingsAndExportsTests : IDisposable
         HttpClient revivedClient = selfUpdate.GetUpdateHttpClientForTest();
         Assert.False(selfUpdate.IsInstanceDisposed);
         Assert.NotSame(firstClient, revivedClient);
+    }
+
+    [Fact]
+    public async Task DefaultHttpClients_RejectUntrustedSelfSignedTlsCertificate()
+    {
+        using RSA rsa = RSA.Create(2048);
+        var certRequest = new CertificateRequest("CN=127.0.0.1", rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        var sanBuilder = new SubjectAlternativeNameBuilder();
+        sanBuilder.AddIpAddress(IPAddress.Loopback);
+        certRequest.CertificateExtensions.Add(sanBuilder.Build());
+
+        using X509Certificate2 ephemeralCert = certRequest.CreateSelfSigned(
+            DateTimeOffset.UtcNow.AddDays(-1),
+            DateTimeOffset.UtcNow.AddDays(1));
+        using X509Certificate2 serverCert = X509CertificateLoader.LoadPkcs12(
+            ephemeralCert.Export(X509ContentType.Pkcs12),
+            password: null);
+
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        Task serverTask = Task.Run(async () =>
+        {
+            byte[] okResponse = Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            for (int i = 0; i < 2; i++)
+            {
+                using TcpClient tcpClient = await listener.AcceptTcpClientAsync(cts.Token);
+                using var sslStream = new SslStream(tcpClient.GetStream(), leaveInnerStreamOpen: false);
+                try
+                {
+                    await sslStream.AuthenticateAsServerAsync(
+                        new SslServerAuthenticationOptions
+                        {
+                            ServerCertificate = serverCert,
+                            ClientCertificateRequired = false
+                        },
+                        cts.Token);
+                    await sslStream.WriteAsync(okResponse, cts.Token);
+                    await sslStream.FlushAsync(cts.Token);
+                }
+                catch (Exception ex) when (ex is IOException or AuthenticationException)
+                {
+                    // Expected when the client rejects the untrusted certificate during TLS handshake.
+                }
+            }
+        }, cts.Token);
+
+        var store = new PgrPluginSettingsStore(_settingsDir);
+        using HttpClient gameClient = PgrGameManager.CreateDefaultHttpClient();
+        using var selfUpdate = new TestableSelfUpdate(store);
+        HttpClient updateClient = selfUpdate.GetUpdateHttpClientForTest();
+
+        string url = $"https://127.0.0.1:{port}/";
+        HttpRequestException gameEx = await Assert.ThrowsAsync<HttpRequestException>(() => gameClient.GetAsync(url, cts.Token));
+        Assert.True(HasExceptionInChain<AuthenticationException>(gameEx), $"Expected AuthenticationException in chain, got: {gameEx}");
+
+        HttpRequestException updateEx = await Assert.ThrowsAsync<HttpRequestException>(() => updateClient.GetAsync(url, cts.Token));
+        Assert.True(HasExceptionInChain<AuthenticationException>(updateEx), $"Expected AuthenticationException in chain, got: {updateEx}");
+
+        await serverTask;
+    }
+
+    private static bool HasExceptionInChain<TException>(Exception? ex) where TException : Exception
+    {
+        for (Exception? current = ex; current is not null; current = current.InnerException)
+        {
+            if (current is TException)
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 }

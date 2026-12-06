@@ -15,7 +15,6 @@ using Hi3Helper.Plugin.PGR.Management.Api;
 using Hi3Helper.Plugin.PGR.Management.PresetConfig;
 using Hi3Helper.Plugin.PGR.Management.Settings;
 using Hi3Helper.Plugin.PGR.Utils;
-using Microsoft.Extensions.Logging;
 using Microsoft.Win32;
 
 namespace Hi3Helper.Plugin.PGR.Management;
@@ -115,7 +114,7 @@ internal partial class PgrGameManager : GameManagerBase, IDisposable
         File.Exists(Path.Combine(CurrentGameInstallPath, "PGR.exe")) &&
         Directory.Exists(Path.Combine(CurrentGameInstallPath, "PGR_Data")) &&
         CurrentGameVersion != GameVersion.Empty &&
-        !IsIncompleteInstallDirectory(CurrentGameInstallPath);
+        !HasQuickIncompleteMarkers(CurrentGameInstallPath);
 
     protected override bool HasUpdate =>
         IsInstalled &&
@@ -406,7 +405,6 @@ internal partial class PgrGameManager : GameManagerBase, IDisposable
         new PluginHttpClientBuilder()
             .SetAllowedDecompression(DecompressionMethods.None)
             .AllowRedirections()
-            .AllowUntrustedCert()
             .AllowCookies()
             .Create();
 
@@ -430,6 +428,43 @@ internal partial class PgrGameManager : GameManagerBase, IDisposable
         }
     }
 
+    private static bool TryCheckQuickIncompleteMarkers(string directoryPath, out bool isIncomplete)
+    {
+        if (File.Exists(Path.Combine(directoryPath, InstallingMarkerFileName)))
+        {
+            isIncomplete = true;
+            return true;
+        }
+
+        string downloadConfigPath = Path.Combine(directoryPath, LauncherDownloadConfigFileName);
+        if (TryReadDownloadConfigState(downloadConfigPath, out string? configState))
+        {
+            isIncomplete = !string.IsNullOrWhiteSpace(configState) &&
+                           !string.Equals(configState, "finish", StringComparison.OrdinalIgnoreCase);
+            return true;
+        }
+
+        isIncomplete = false;
+        return false;
+    }
+
+    private static bool HasQuickIncompleteMarkers(string? directoryPath)
+    {
+        if (string.IsNullOrWhiteSpace(directoryPath) || !Directory.Exists(directoryPath))
+        {
+            return false;
+        }
+
+        try
+        {
+            return TryCheckQuickIncompleteMarkers(directoryPath, out bool isIncomplete) && isIncomplete;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
+        {
+            return false;
+        }
+    }
+
     internal static bool IsIncompleteInstallDirectory(string? directoryPath)
     {
         if (string.IsNullOrWhiteSpace(directoryPath) || !Directory.Exists(directoryPath))
@@ -439,16 +474,9 @@ internal partial class PgrGameManager : GameManagerBase, IDisposable
 
         try
         {
-            if (File.Exists(Path.Combine(directoryPath, InstallingMarkerFileName)))
+            if (TryCheckQuickIncompleteMarkers(directoryPath, out bool isIncomplete))
             {
-                return true;
-            }
-
-            string downloadConfigPath = Path.Combine(directoryPath, LauncherDownloadConfigFileName);
-            if (TryReadDownloadConfigState(downloadConfigPath, out string? configState))
-            {
-                return !string.IsNullOrWhiteSpace(configState) &&
-                       !string.Equals(configState, "finish", StringComparison.OrdinalIgnoreCase);
+                return isIncomplete;
             }
 
             foreach (string partialFile in Directory.EnumerateFiles(directoryPath, "*.pgrdl", SearchOption.AllDirectories))
@@ -570,7 +598,7 @@ internal partial class PgrGameManager : GameManagerBase, IDisposable
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
                 {
-                    TryLogWarning(ex, "Registry probe failed for {0}/{1}.", hive, view);
+                    PgrLog.Warn(ex, "Registry probe failed for {0}/{1}.", hive, view);
                 }
             }
         }
@@ -894,16 +922,5 @@ internal partial class PgrGameManager : GameManagerBase, IDisposable
         }
 
         return false;
-    }
-
-    private static void TryLogWarning(Exception exception, string message, params object?[] args)
-    {
-        try
-        {
-            SharedStatic.InstanceLogger?.LogWarning(exception, message, args);
-        }
-        catch
-        {
-        }
     }
 }

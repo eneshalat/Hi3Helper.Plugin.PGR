@@ -11,7 +11,6 @@ using Hi3Helper.Plugin.Core.Utility;
 using Hi3Helper.Plugin.PGR.Management.Api;
 using Hi3Helper.Plugin.PGR.Management.PresetConfig;
 using Hi3Helper.Plugin.PGR.Utils;
-using Microsoft.Extensions.Logging;
 
 namespace Hi3Helper.Plugin.PGR;
 
@@ -87,7 +86,7 @@ public partial class Exports
         string? installDir = TryGetInstallDirectory(context);
         if (string.IsNullOrWhiteSpace(installDir))
         {
-            LogLaunchWarning("Cannot launch PGR: game install directory is not set.");
+            PgrLog.Warn("Cannot launch PGR: game install directory is not set.");
             return (true, Task.FromResult(false));
         }
 
@@ -195,7 +194,7 @@ public partial class Exports
                 }
                 catch (Exception ex) when (ex is Win32Exception or InvalidOperationException or NotSupportedException)
                 {
-                    LogLaunchWarning(ex, "Failed to kill PGR.exe process {0}; it may be elevated or already exited.", process.Id);
+                    PgrLog.Warn(ex, "Failed to kill PGR.exe process {0}; it may be elevated or already exited.", process.Id);
                 }
             }
 
@@ -219,7 +218,7 @@ public partial class Exports
         string executablePath = Path.Combine(normalizedDir, "PGR.exe");
         if (!File.Exists(executablePath))
         {
-            LogLaunchWarning("Cannot launch PGR: executable '{0}' does not exist.", executablePath);
+            PgrLog.Warn("Cannot launch PGR: executable '{0}' does not exist.", executablePath);
             return false;
         }
 
@@ -252,7 +251,7 @@ public partial class Exports
                     }
                     catch (Exception ex) when (ex is Win32Exception or InvalidOperationException or NotSupportedException)
                     {
-                        LogLaunchWarning(ex, "Could not set process priority '{0}' on PGR.exe (possible UIPI elevation boundary).", processPriority);
+                        PgrLog.Warn(ex, "Could not set process priority '{0}' on PGR.exe (possible UIPI elevation boundary).", processPriority);
                     }
                 }
             }
@@ -281,7 +280,7 @@ public partial class Exports
         }
         catch (Exception ex) when (ex is Win32Exception or InvalidOperationException or IOException)
         {
-            LogLaunchWarning(ex, "Failed to launch PGR executable '{0}'.", executablePath);
+            PgrLog.Warn(ex, "Failed to launch PGR executable '{0}'.", executablePath);
             return false;
         }
         finally
@@ -376,40 +375,6 @@ public partial class Exports
         foreach (Process process in processes)
         {
             process.Dispose();
-        }
-    }
-
-    private static void LogLaunchWarning(string message, params object?[] args)
-    {
-        ILogger? logger = SharedStatic.InstanceLogger;
-        if (logger is null)
-        {
-            return;
-        }
-
-        try
-        {
-            logger.LogWarning(message, args);
-        }
-        catch (Exception ex) when (ex is ObjectDisposedException or InvalidOperationException or NullReferenceException)
-        {
-        }
-    }
-
-    private static void LogLaunchWarning(Exception exception, string message, params object?[] args)
-    {
-        ILogger? logger = SharedStatic.InstanceLogger;
-        if (logger is null)
-        {
-            return;
-        }
-
-        try
-        {
-            logger.LogWarning(exception, message, args);
-        }
-        catch (Exception ex) when (ex is ObjectDisposedException or InvalidOperationException or NullReferenceException)
-        {
         }
     }
 }

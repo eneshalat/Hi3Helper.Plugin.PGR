@@ -12,7 +12,7 @@ using System.Threading.Tasks;
 using Hi3Helper.Plugin.Core;
 using Hi3Helper.Plugin.Core.Utility;
 using Hi3Helper.Plugin.PGR.Management.Api;
-using Microsoft.Extensions.Logging;
+using Hi3Helper.Plugin.PGR.Utils;
 
 namespace Hi3Helper.Plugin.PGR.Management;
 
@@ -20,6 +20,10 @@ internal partial class PgrGameInstaller
 {
     private const int DownloadBufferSize = 81920;
     private const int HashBufferSize = 1024 * 1024;
+    private const int ChunkMaxRetryCount = 5;
+
+    internal TimeSpan ChunkAttemptTimeout { get; set; } = TimeSpan.FromSeconds(10);
+    internal TimeSpan ChunkRetryDelay { get; set; } = TimeSpan.FromSeconds(1);
 
     private enum ChunkedDownloadOutcome
     {
@@ -146,6 +150,9 @@ internal partial class PgrGameInstaller
 
                         if (chunkOutcome == ChunkedDownloadOutcome.RangeNotSupported)
                         {
+                            DeleteFileIfExists(tempPartPath);
+                            SyncAggregateProgress(0);
+                            Array.Clear(chunkTracked!);
                             fallbackToWholeFile = true;
                         }
                     }
@@ -348,93 +355,181 @@ internal partial class PgrGameInstaller
                     continue;
                 }
 
-                long resume = hasHash ? 0L : available;
-                if (chunkTracked[chunkIdx] != resume)
+                long chunkDownloaded = hasHash ? 0L : available;
+                if (chunkTracked[chunkIdx] != chunkDownloaded)
                 {
-                    totalTracked += resume - chunkTracked[chunkIdx];
-                    chunkTracked[chunkIdx] = resume;
+                    totalTracked += chunkDownloaded - chunkTracked[chunkIdx];
+                    chunkTracked[chunkIdx] = chunkDownloaded;
                     syncAggregateProgress(totalTracked);
                 }
 
-                long chunkDownloaded = resume;
-                SharedStaticV1Ext.InvokePerFileProgress(start + resume, expectedSize);
+                SharedStaticV1Ext.InvokePerFileProgress(start + chunkDownloaded, expectedSize);
 
-                using var request = new HttpRequestMessage(HttpMethod.Get, targetUri);
-                request.Headers.Range = new RangeHeaderValue(start + resume, end);
-
-                using HttpResponseMessage response = await client
-                    .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token)
-                    .ConfigureAwait(false);
-
-                if (response.StatusCode == HttpStatusCode.OK)
+                for (int attempt = 0; ; attempt++)
                 {
-                    return ChunkedDownloadOutcome.RangeNotSupported;
-                }
-
-                if (response.StatusCode != HttpStatusCode.PartialContent)
-                {
-                    string bodyPreview = await ReadBoundedErrorPreviewAsync(response, token).ConfigureAwait(false);
-                    TryLogWarning(
-                        "Chunk GET failed HTTP {0} for '{1}' (range {2}-{3}). Body preview: {4}",
-                        (int)response.StatusCode,
-                        targetUri,
-                        start + resume,
-                        end,
-                        bodyPreview);
-
-                    throw new HttpRequestException(
-                        $"Chunk download failed with HTTP {(int)response.StatusCode} for '{targetUri}' (bytes {start + resume}-{end}).",
-                        null,
-                        response.StatusCode);
-                }
-
-                ContentRangeHeaderValue? range = response.Content.Headers.ContentRange;
-                if (range is null ||
-                    !string.Equals(range.Unit, "bytes", StringComparison.OrdinalIgnoreCase) ||
-                    range.From != start + resume ||
-                    range.To != end ||
-                    range.Length != expectedSize)
-                {
-                    throw new InvalidDataException(
-                        $"Invalid Content-Range response for chunk {start + resume}-{end}/{expectedSize} from '{targetUri}'.");
-                }
-
-                await using Stream content = await response.Content.ReadAsStreamAsync(token).ConfigureAwait(false);
-                fs.Position = start + resume;
-                long remaining = length - resume;
-
-                while (remaining > 0)
-                {
-                    int toRead = (int)Math.Min(buffer.Length, remaining);
-                    int read = await content.ReadAsync(buffer.AsMemory(0, toRead), token).ConfigureAwait(false);
-                    if (read == 0)
+                    token.ThrowIfCancellationRequested();
+                    if (chunkDownloaded >= length)
                     {
-                        throw new EndOfStreamException(
-                            $"Incomplete chunk response for {start + resume}-{end} from '{targetUri}'.");
+                        if (hasHash && await ChunkMatchesAsync(fs, start, length, chunk.Md5!, buffer, token).ConfigureAwait(false))
+                        {
+                            break;
+                        }
+
+                        totalTracked -= chunkTracked[chunkIdx];
+                        chunkTracked[chunkIdx] = 0;
+                        chunkDownloaded = 0;
+                        syncAggregateProgress(totalTracked);
+                        SharedStaticV1Ext.InvokePerFileProgress(start, expectedSize);
                     }
 
-                    await fs.WriteAsync(buffer.AsMemory(0, read), token).ConfigureAwait(false);
-                    remaining -= read;
-                    chunkDownloaded += read;
-                    chunkTracked[chunkIdx] = chunkDownloaded;
-                    totalTracked += read;
-                    SharedStaticV1Ext.InvokePerFileProgress(start + chunkDownloaded, expectedSize);
-                    syncAggregateProgress(totalTracked);
-                    await SpeedLimiterService.AddBytesOrWaitAsync(throttleContext, read, token).ConfigureAwait(false);
-                }
+                    long resume = chunkDownloaded;
+                    bool md5Mismatch = false;
 
-                if (await content.ReadAsync(buffer.AsMemory(0, 1), token).ConfigureAwait(false) != 0)
-                {
-                    throw new InvalidDataException(
-                        $"Chunk response exceeded requested range {start + resume}-{end} from '{targetUri}'.");
-                }
+                    try
+                    {
+                        CancellationTokenSource attemptCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+                        try
+                        {
+                            attemptCts.CancelAfter(ChunkAttemptTimeout);
 
-                if (hasHash && !await ChunkMatchesAsync(fs, start, length, chunk.Md5!, buffer, token).ConfigureAwait(false))
-                {
-                    totalTracked -= chunkTracked[chunkIdx];
-                    chunkTracked[chunkIdx] = 0;
-                    syncAggregateProgress(totalTracked);
-                    throw new InvalidDataException($"Chunk MD5 mismatch for bytes {start}-{end} of '{targetUri}'.");
+                            using var request = new HttpRequestMessage(HttpMethod.Get, targetUri);
+                            request.Headers.Range = new RangeHeaderValue(start + resume, end);
+
+                            using HttpResponseMessage response = await client
+                                .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, attemptCts.Token)
+                                .ConfigureAwait(false);
+                            attemptCts.CancelAfter(Timeout.InfiniteTimeSpan);
+
+                            if (response.StatusCode == HttpStatusCode.OK)
+                            {
+                                return ChunkedDownloadOutcome.RangeNotSupported;
+                            }
+
+                            if (response.StatusCode != HttpStatusCode.PartialContent)
+                            {
+                                attemptCts = RefreshAttemptTimeout(attemptCts, token);
+                                string bodyPreview = await ReadBoundedErrorPreviewAsync(response, attemptCts.Token).ConfigureAwait(false);
+                                attemptCts.CancelAfter(Timeout.InfiniteTimeSpan);
+                                token.ThrowIfCancellationRequested();
+
+                                PgrLog.Warn(
+                                    "Chunk GET failed HTTP {0} for '{1}' (range {2}-{3}). Body preview: {4}",
+                                    (int)response.StatusCode,
+                                    targetUri,
+                                    start + resume,
+                                    end,
+                                    bodyPreview);
+
+                                throw new HttpRequestException(
+                                    $"Chunk download failed with HTTP {(int)response.StatusCode} for '{targetUri}' (bytes {start + resume}-{end}).",
+                                    null,
+                                    response.StatusCode);
+                            }
+
+                            ContentRangeHeaderValue? range = response.Content.Headers.ContentRange;
+                            if (range is null ||
+                                !string.Equals(range.Unit, "bytes", StringComparison.OrdinalIgnoreCase) ||
+                                range.From != start + resume ||
+                                range.To != end ||
+                                range.Length != expectedSize)
+                            {
+                                throw new InvalidDataException(
+                                    $"Invalid Content-Range response for chunk {start + resume}-{end}/{expectedSize} from '{targetUri}'.");
+                            }
+
+                            attemptCts = RefreshAttemptTimeout(attemptCts, token);
+                            await using Stream content = await response.Content.ReadAsStreamAsync(attemptCts.Token).ConfigureAwait(false);
+                            attemptCts.CancelAfter(Timeout.InfiniteTimeSpan);
+
+                            fs.Position = start + resume;
+                            long remaining = length - resume;
+
+                            while (remaining > 0)
+                            {
+                                attemptCts = RefreshAttemptTimeout(attemptCts, token);
+                                int toRead = (int)Math.Min(buffer.Length, remaining);
+                                int read = await content.ReadAsync(buffer.AsMemory(0, toRead), attemptCts.Token).ConfigureAwait(false);
+                                attemptCts.CancelAfter(Timeout.InfiniteTimeSpan);
+
+                                if (read == 0)
+                                {
+                                    throw new EndOfStreamException(
+                                        $"Incomplete chunk response for {start + resume}-{end} from '{targetUri}'.");
+                                }
+
+                                await fs.WriteAsync(buffer.AsMemory(0, read), token).ConfigureAwait(false);
+                                remaining -= read;
+                                chunkDownloaded += read;
+                                chunkTracked[chunkIdx] = chunkDownloaded;
+                                totalTracked += read;
+                                SharedStaticV1Ext.InvokePerFileProgress(start + chunkDownloaded, expectedSize);
+                                syncAggregateProgress(totalTracked);
+                                await SpeedLimiterService.AddBytesOrWaitAsync(throttleContext, read, token).ConfigureAwait(false);
+                            }
+
+                            attemptCts = RefreshAttemptTimeout(attemptCts, token);
+                            int trailingRead = await content.ReadAsync(buffer.AsMemory(0, 1), attemptCts.Token).ConfigureAwait(false);
+                            attemptCts.CancelAfter(Timeout.InfiniteTimeSpan);
+                            if (trailingRead != 0)
+                            {
+                                throw new InvalidDataException(
+                                    $"Chunk response exceeded requested range {start + resume}-{end} from '{targetUri}'.");
+                            }
+                        }
+                        finally
+                        {
+                            attemptCts.Dispose();
+                        }
+
+                        if (!hasHash || await ChunkMatchesAsync(fs, start, length, chunk.Md5!, buffer, token).ConfigureAwait(false))
+                        {
+                            break;
+                        }
+
+                        totalTracked -= chunkTracked[chunkIdx];
+                        chunkTracked[chunkIdx] = 0;
+                        chunkDownloaded = 0;
+                        syncAggregateProgress(totalTracked);
+                        SharedStaticV1Ext.InvokePerFileProgress(start, expectedSize);
+                        md5Mismatch = true;
+
+                        if (attempt >= ChunkMaxRetryCount)
+                        {
+                            throw new InvalidDataException($"Chunk MD5 mismatch for bytes {start}-{end} of '{targetUri}'.");
+                        }
+
+                        PgrLog.Warn(
+                            "Chunk {0}/{1} attempt {2}/{3} failed MD5 check for bytes {4}-{5} of '{6}'; retrying.",
+                            chunkIdx + 1,
+                            chunkInfos.Length,
+                            attempt + 1,
+                            ChunkMaxRetryCount + 1,
+                            start,
+                            end,
+                            targetUri);
+                    }
+                    catch (Exception ex) when (!md5Mismatch &&
+                                               !token.IsCancellationRequested &&
+                                               IsRetryableChunkException(ex) &&
+                                               attempt < ChunkMaxRetryCount)
+                    {
+                        PgrLog.Warn(
+                            ex,
+                            "Chunk {0}/{1} attempt {2}/{3} failed for '{4}' (range {5}-{6}); retrying in {7}ms.",
+                            chunkIdx + 1,
+                            chunkInfos.Length,
+                            attempt + 1,
+                            ChunkMaxRetryCount + 1,
+                            targetUri,
+                            start + resume,
+                            end,
+                            (long)ChunkRetryDelay.TotalMilliseconds);
+                    }
+
+                    if (ChunkRetryDelay > TimeSpan.Zero)
+                    {
+                        await Task.Delay(ChunkRetryDelay, token).ConfigureAwait(false);
+                    }
                 }
             }
 
@@ -447,6 +542,35 @@ internal partial class PgrGameInstaller
             ArrayPool<byte>.Shared.Return(buffer);
         }
     }
+
+    private CancellationTokenSource RefreshAttemptTimeout(CancellationTokenSource attemptCts, CancellationToken token)
+    {
+        if (attemptCts.IsCancellationRequested && !token.IsCancellationRequested)
+        {
+            CancellationTokenSource nextCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+            attemptCts.Dispose();
+            attemptCts = nextCts;
+        }
+
+        attemptCts.CancelAfter(ChunkAttemptTimeout);
+        return attemptCts;
+    }
+
+    private static bool IsPermanentChunkHttpStatus(HttpStatusCode statusCode) =>
+        statusCode is HttpStatusCode.BadRequest
+            or HttpStatusCode.Unauthorized
+            or HttpStatusCode.Forbidden
+            or HttpStatusCode.NotFound
+            or HttpStatusCode.MethodNotAllowed
+            or HttpStatusCode.Gone;
+
+    private static bool IsRetryableChunkException(Exception ex) => ex switch
+    {
+        HttpRequestException httpEx => httpEx.StatusCode is not HttpStatusCode status || !IsPermanentChunkHttpStatus(status),
+        IOException => true,
+        OperationCanceledException => true,
+        _ => false
+    };
 
     internal static async Task<string> ComputeFileMd5HexAsync(string path, CancellationToken token)
     {
@@ -529,7 +653,7 @@ internal partial class PgrGameInstaller
             HttpStatusCode statusCode = response.StatusCode;
             string bodyPreview = await ReadBoundedErrorPreviewAsync(response, token).ConfigureAwait(false);
             response.Dispose();
-            TryLogWarning("Download GET failed HTTP {0} for '{1}'. Body preview: {2}", (int)statusCode, targetUri, bodyPreview);
+            PgrLog.Warn("Download GET failed HTTP {0} for '{1}'. Body preview: {2}", (int)statusCode, targetUri, bodyPreview);
             throw new HttpRequestException(
                 $"Download request failed with HTTP {(int)statusCode} for '{targetUri}'.",
                 null,
@@ -718,17 +842,6 @@ internal partial class PgrGameInstaller
         catch (Exception ex) when (ex is HttpRequestException or IOException or OperationCanceledException)
         {
             return string.Empty;
-        }
-    }
-
-    private static void TryLogWarning(string message, params object?[] args)
-    {
-        try
-        {
-            SharedStatic.InstanceLogger?.LogWarning(message, args);
-        }
-        catch
-        {
         }
     }
 

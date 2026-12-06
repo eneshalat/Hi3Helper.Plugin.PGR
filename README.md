@@ -11,6 +11,7 @@
 ![Collapse API](https://img.shields.io/badge/Collapse%20Plugin%20API-0.1.7.0-blue?style=flat-square)
 ![.NET 11 NativeAOT](https://img.shields.io/badge/.NET%2011-NativeAOT-512BD4?style=flat-square)
 ![Platform](https://img.shields.io/badge/Platform-Windows%20x64-0078D6?style=flat-square)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg?style=flat-square)](LICENSE)
 
 [Quick Start](#quick-start) • [Supported Regions](#supported-regions) • [Configuration](#configuration--token-overrides) • [Architecture](#architecture-overview) • [Documentation](#documentation) • [Build & Package](#build-test--package)
 
@@ -182,3 +183,7 @@ Full product and developer guides live in [`docs/hi3helper.pgr/`](docs/hi3helper
 - Built for **[Collapse Launcher](https://github.com/CollapseLauncher/Collapse)** on `Hi3Helper.Plugin.Core` `0.1.7`.
 - Delta patching powered by [`SharpHPatchZ`](https://www.nuget.org/packages/SharpHPatchZ) (`3.1.0`).
 - *Punishing: Gray Raven* (*战双帕弥什*) and all related assets and trademarks belong to **Kuro Games**. This repository is an unofficial community plugin not affiliated with or endorsed by Kuro Games.
+
+## License
+
+Licensed under the [MIT License](LICENSE).

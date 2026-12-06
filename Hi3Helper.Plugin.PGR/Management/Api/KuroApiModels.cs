@@ -276,6 +276,39 @@ internal sealed class KuroSlideshowItem
     public string? Md5 { get; set; }
 }
 
+internal sealed class KuroSocialMediaResponse
+{
+    [JsonPropertyName("data")]
+    public KuroSocialMediaItem[]? Data { get; set; }
+
+    [JsonPropertyName("switch")]
+    public int Switch { get; set; }
+}
+
+internal sealed class KuroSocialMediaItem
+{
+    [JsonPropertyName("icon")]
+    public string? Icon { get; set; }
+
+    [JsonPropertyName("name")]
+    public string? Name { get; set; }
+
+    [JsonPropertyName("iconJumpUrl")]
+    public string? IconJumpUrl { get; set; }
+
+    [JsonPropertyName("qrCode")]
+    public KuroSocialQrCode? QrCode { get; set; }
+}
+
+internal sealed class KuroSocialQrCode
+{
+    [JsonPropertyName("qrCodeUrl")]
+    public string? QrCodeUrl { get; set; }
+
+    [JsonPropertyName("qrCodeExplain")]
+    public string? QrCodeExplain { get; set; }
+}
+
 internal sealed class KuroLauncherDownloadConfig
 {
     [JsonPropertyName("version")]

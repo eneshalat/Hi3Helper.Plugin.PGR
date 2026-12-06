@@ -163,7 +163,12 @@ internal partial class PgrLauncherApiNews : LauncherApiNewsBase, IDisposable
             }
         }
 
-        KuroInformationResponse? info = await _apiClient.FetchInformationAsync(token).ConfigureAwait(false);
+        Task<KuroInformationResponse?> infoTask = _apiClient.FetchInformationAsync(token);
+        Task<KuroSocialMediaResponse?> socialTask = _apiClient.FetchSocialMediaAsync(token);
+        await Task.WhenAll(infoTask, socialTask).ConfigureAwait(false);
+
+        KuroInformationResponse? info = await infoTask.ConfigureAwait(false);
+        KuroSocialMediaResponse? social = await socialTask.ConfigureAwait(false);
 
         using (ThisInstanceLock.EnterScope())
         {
@@ -188,7 +193,7 @@ internal partial class PgrLauncherApiNews : LauncherApiNewsBase, IDisposable
 
             try
             {
-                nextSocial = AllocateSocialMediaEntries(_region.SocialLinks);
+                nextSocial = AllocateSocialMediaEntries(social, _region.SocialLinks);
             }
             catch
             {
@@ -320,15 +325,76 @@ internal partial class PgrLauncherApiNews : LauncherApiNewsBase, IDisposable
         }
     }
 
-    private static PluginDisposableMemory<LauncherSocialMediaEntry> AllocateSocialMediaEntries((string Name, string Url)[] socialLinks)
+    private static PluginDisposableMemory<LauncherSocialMediaEntry> AllocateSocialMediaEntries(
+        KuroSocialMediaResponse? socialResponse,
+        (string Name, string Url)[] fallbackSocialLinks)
     {
-        if (socialLinks.Length == 0)
+        if (socialResponse?.Data is { Length: > 0 } apiItems)
+        {
+            var apiCollected = new List<(string IconUrl, string Name, string? ClickUrl, string? QrUrl, string? QrDesc)>(apiItems.Length);
+            foreach (KuroSocialMediaItem? item in apiItems)
+            {
+                if (item is null || string.IsNullOrWhiteSpace(item.Icon))
+                {
+                    continue;
+                }
+
+                string? clickUrl = string.IsNullOrWhiteSpace(item.IconJumpUrl) ? null : item.IconJumpUrl.Trim();
+                string? qrUrl = string.IsNullOrWhiteSpace(item.QrCode?.QrCodeUrl) ? null : item.QrCode.QrCodeUrl.Trim();
+                if (clickUrl is null && qrUrl is null)
+                {
+                    continue;
+                }
+
+                string name = item.Name?.Trim() ?? string.Empty;
+                string? qrDesc = string.IsNullOrWhiteSpace(item.QrCode?.QrCodeExplain) ? null : item.QrCode.QrCodeExplain.Trim();
+                apiCollected.Add((item.Icon.Trim(), name, clickUrl, qrUrl, qrDesc));
+            }
+
+            if (apiCollected.Count > 0)
+            {
+                PluginDisposableMemory<LauncherSocialMediaEntry> apiMemory =
+                    PluginDisposableMemory<LauncherSocialMediaEntry>.Alloc(apiCollected.Count, isZeroed: true, isDisposable: false);
+                try
+                {
+                    for (int i = 0; i < apiCollected.Count; i++)
+                    {
+                        (string iconUrl, string name, string? clickUrl, string? qrUrl, string? qrDesc) = apiCollected[i];
+                        apiMemory[i].WriteIcon(iconUrl);
+                        apiMemory[i].WriteDescription(name);
+                        if (clickUrl is not null)
+                        {
+                            apiMemory[i].WriteClickUrl(clickUrl);
+                        }
+
+                        if (qrUrl is not null)
+                        {
+                            apiMemory[i].WriteQrImage(qrUrl);
+                        }
+
+                        if (qrDesc is not null)
+                        {
+                            apiMemory[i].WriteQrImageDescription(qrDesc);
+                        }
+                    }
+
+                    return apiMemory;
+                }
+                catch
+                {
+                    PgrLauncherApiMedia.FreeDisposableMemory(ref apiMemory);
+                    throw;
+                }
+            }
+        }
+
+        if (fallbackSocialLinks.Length == 0)
         {
             return PluginDisposableMemory<LauncherSocialMediaEntry>.Empty;
         }
 
-        var collected = new List<(string Name, string Url)>(socialLinks.Length);
-        foreach ((string name, string url) in socialLinks)
+        var collected = new List<(string Name, string Url)>(fallbackSocialLinks.Length);
+        foreach ((string name, string url) in fallbackSocialLinks)
         {
             if (string.IsNullOrWhiteSpace(name) || string.IsNullOrWhiteSpace(url))
             {

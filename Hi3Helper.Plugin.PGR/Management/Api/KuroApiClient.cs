@@ -218,6 +218,16 @@ internal sealed class KuroApiClient
             token);
     }
 
+    public Task<KuroSocialMediaResponse?> FetchSocialMediaAsync(CancellationToken token)
+    {
+        string escapedLang = Uri.EscapeDataString(_region.Language);
+
+        return FetchOptionalDiscoveryJsonAsync(
+            (appId, apiToken) => $"/launcher/{_region.GameId}/{appId}_{apiToken}/social/{escapedLang}.json",
+            PgrJsonContext.Default.KuroSocialMediaResponse,
+            token);
+    }
+
     public async Task<T> FetchFromCdnJsonAsync<T>(
         IReadOnlyList<string> cdnRoots,
         string relativePath,

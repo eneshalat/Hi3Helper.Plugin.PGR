@@ -585,6 +585,61 @@ public sealed class GameManagerAndMediaNewsTests : IDisposable
     }
 
     [Fact]
+    public async Task PgrLauncherApiNews_LiveSocialEndpoint_PopulatesSideIconsAndQrCodes()
+    {
+        await using var server = new MockKuroServer();
+        server.MapJson(
+            "/launcher/G143/50015_TestToken123/social/en.json",
+            """
+            {
+              "data": [
+                {
+                  "icon": "https://cdn.example.com/icons/discord.png",
+                  "name": "Discord",
+                  "iconJumpUrl": "https://discord.gg/pgr",
+                  "qrCode": null
+                },
+                {
+                  "icon": "https://cdn.example.com/icons/wechat.png",
+                  "name": "WeChat",
+                  "iconJumpUrl": null,
+                  "qrCode": {
+                    "qrCodeUrl": "https://cdn.example.com/qr/wechat.png",
+                    "qrCodeExplain": "Scan QR"
+                  }
+                }
+              ],
+              "switch": 1
+            }
+            """);
+
+        using HttpClient http = CreateNoAutoDecompressHttpClient();
+        var store = new PgrPluginSettingsStore(_settingsDir);
+        using var news = new PgrLauncherApiNews(CreateMockRegion(server.BaseUri.ToString()), store, http);
+
+        Assert.Equal(0, await news.InitializeAsync(CancellationToken.None));
+
+        news.GetSocialMediaEntries(out nint socHandle, out int socCount, out bool socDisposable, out bool socAllocated);
+        Assert.True(socAllocated);
+        Assert.Equal(2, socCount);
+
+        var socMarshal = new PluginDisposableMemoryMarshal(socHandle, socCount, socDisposable);
+        using PluginDisposableMemory<LauncherSocialMediaEntry> socSpan = socMarshal.ToManagedSpan<LauncherSocialMediaEntry>();
+
+        Assert.Equal("https://cdn.example.com/icons/discord.png", socSpan[0].IconPath);
+        Assert.Equal("Discord", socSpan[0].Description);
+        Assert.Equal("https://discord.gg/pgr", socSpan[0].ClickUrl);
+        Assert.True(socSpan[0].Flags.HasFlag(LauncherSocialMediaEntryFlag.IconIsPath));
+
+        Assert.Equal("https://cdn.example.com/icons/wechat.png", socSpan[1].IconPath);
+        Assert.Equal("WeChat", socSpan[1].Description);
+        Assert.Null(socSpan[1].ClickUrl);
+        Assert.Equal("https://cdn.example.com/qr/wechat.png", socSpan[1].QrPath);
+        Assert.Equal("Scan QR", socSpan[1].QrDescription);
+        Assert.True(socSpan[1].Flags.HasFlag(LauncherSocialMediaEntryFlag.QrImageIsPath));
+    }
+
+    [Fact]
     public async Task DefaultHttpClients_UseNoAutoDecompressAndDisposeCleanly()
     {
         await using var server = new MockKuroServer();

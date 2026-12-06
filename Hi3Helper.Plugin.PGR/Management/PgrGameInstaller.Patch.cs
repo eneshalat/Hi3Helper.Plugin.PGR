@@ -82,7 +82,7 @@ internal partial class PgrGameInstaller
         }
         catch (Exception ex) when (ex is HttpRequestException or JsonException or InvalidDataException)
         {
-            TryLogWarning(ex, "Failed to fetch or parse patch index '{0}'; falling back to full resource sync.", patchConfig.IndexFile);
+            PgrLog.Warn(ex, "Failed to fetch or parse patch index '{0}'; falling back to full resource sync.", patchConfig.IndexFile);
         }
 
         if (patchIndex is null)
@@ -194,7 +194,7 @@ internal partial class PgrGameInstaller
                 }
                 catch (Exception rollbackEx)
                 {
-                    TryLogWarning(rollbackEx, "Rollback failed while restoring '{0}'.", destPath);
+                    PgrLog.Warn(rollbackEx, "Rollback failed while restoring '{0}'.", destPath);
                 }
             }
 
@@ -215,7 +215,7 @@ internal partial class PgrGameInstaller
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
-                TryLogWarning(ex, "Failed to delete patch backup file '{0}' after commit.", backupPath);
+                PgrLog.Warn(ex, "Failed to delete patch backup file '{0}' after commit.", backupPath);
             }
         }
     }
@@ -312,11 +312,11 @@ internal partial class PgrGameInstaller
                 {
                     if (HPatchZNative.IsLikelySourceDataMismatch(ex))
                     {
-                        TryLogWarning(ex, "Patch group '{0}' failed due to source data mismatch; scheduling fallback download from resource.json.", group.DiffRelativeKey);
+                        PgrLog.Warn(ex, "Patch group '{0}' failed due to source data mismatch; scheduling fallback download from resource.json.", group.DiffRelativeKey);
                     }
                     else
                     {
-                        TryLogWarning(ex, "Patch group '{0}' failed; scheduling fallback download from resource.json.", group.DiffRelativeKey);
+                        PgrLog.Warn(ex, "Patch group '{0}' failed; scheduling fallback download from resource.json.", group.DiffRelativeKey);
                     }
                 }
 
@@ -372,7 +372,7 @@ internal partial class PgrGameInstaller
                 }
                 catch (Exception ex) when (ex is HttpRequestException or IOException or InvalidDataException or UnauthorizedAccessException)
                 {
-                    TryLogWarning(ex, "Failed to apply .krzip archive '{0}'; falling back to resource.json sync.", zipRes.RelativeKey);
+                    PgrLog.Warn(ex, "Failed to apply .krzip archive '{0}'; falling back to resource.json sync.", zipRes.RelativeKey);
                     fullFallbackRequired = true;
                 }
 
@@ -406,7 +406,7 @@ internal partial class PgrGameInstaller
                 }
                 catch (Exception ex) when (ex is HttpRequestException or IOException or InvalidDataException or UnauthorizedAccessException)
                 {
-                    TryLogWarning(ex, "Failed to apply patch resource '{0}'; scheduling fallback.", directRes.RelativeKey);
+                    PgrLog.Warn(ex, "Failed to apply patch resource '{0}'; scheduling fallback.", directRes.RelativeKey);
                     failedTargetKeys.Add(directRes.RelativeKey);
                 }
 
@@ -587,7 +587,7 @@ internal partial class PgrGameInstaller
         }
         catch (Exception ex) when (ex is IOException or InvalidDataException or InvalidOperationException or NotSupportedException or EndOfStreamException)
         {
-            TryLogWarning(ex, "Corrupt or unreadable HDiff header in '{0}'.", stagedDiffPath);
+            PgrLog.Warn(ex, "Corrupt or unreadable HDiff header in '{0}'.", stagedDiffPath);
             return false;
         }
 
@@ -940,7 +940,7 @@ internal partial class PgrGameInstaller
                                     System.Net.HttpStatusCode statusCode = response.StatusCode;
                                     string bodyPreview = await ReadBoundedErrorPreviewAsync(response, attemptToken).ConfigureAwait(false);
                                     response.Dispose();
-                                    TryLogWarning("Download GET failed HTTP {0} for '{1}'. Body preview: {2}", (int)statusCode, targetUri, bodyPreview);
+                                    PgrLog.Warn("Download GET failed HTTP {0} for '{1}'. Body preview: {2}", (int)statusCode, targetUri, bodyPreview);
                                     throw new HttpRequestException(
                                         $"Download failed with HTTP {(int)statusCode} for '{targetUri}'.",
                                         null,
@@ -1186,7 +1186,7 @@ internal partial class PgrGameInstaller
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            TryLogWarning(ex, "Failed to clean up temporary directory '{0}'.", directoryPath);
+            PgrLog.Warn(ex, "Failed to clean up temporary directory '{0}'.", directoryPath);
         }
     }
 

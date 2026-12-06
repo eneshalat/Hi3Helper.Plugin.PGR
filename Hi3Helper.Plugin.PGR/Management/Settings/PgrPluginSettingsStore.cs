@@ -5,7 +5,7 @@ using System.Text.Json;
 using System.Threading;
 using Hi3Helper.Plugin.Core;
 using Hi3Helper.Plugin.PGR.Management.Api;
-using Microsoft.Extensions.Logging;
+using Hi3Helper.Plugin.PGR.Utils;
 
 namespace Hi3Helper.Plugin.PGR.Management.Settings;
 
@@ -109,7 +109,7 @@ internal sealed class PgrPluginSettingsStore
             byte[] rawBytes = File.ReadAllBytes(SettingsFilePath);
             if (rawBytes.Length == 0)
             {
-                LogWarning("Settings file '{0}' is empty; reverting to defaults.", SettingsFilePath);
+                PgrLog.Warn("Settings file '{0}' is empty; reverting to defaults.", SettingsFilePath);
                 return new PgrPluginSettingsDocument();
             }
 
@@ -119,7 +119,7 @@ internal sealed class PgrPluginSettingsStore
 
             if (parsed is null)
             {
-                LogWarning("Settings file '{0}' deserialized to null; reverting to defaults.", SettingsFilePath);
+                PgrLog.Warn("Settings file '{0}' deserialized to null; reverting to defaults.", SettingsFilePath);
                 return new PgrPluginSettingsDocument();
             }
 
@@ -128,7 +128,7 @@ internal sealed class PgrPluginSettingsStore
         }
         catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException)
         {
-            LogWarning(ex, "Failed to read or parse settings file '{0}'; reverting to defaults.", SettingsFilePath);
+            PgrLog.Warn(ex, "Failed to read or parse settings file '{0}'; reverting to defaults.", SettingsFilePath);
             return new PgrPluginSettingsDocument();
         }
     }
@@ -154,27 +154,5 @@ internal sealed class PgrPluginSettingsStore
 
         settings = null;
         return false;
-    }
-
-    private static void LogWarning(string message, params object?[] args)
-    {
-        try
-        {
-            SharedStatic.InstanceLogger?.LogWarning(message, args);
-        }
-        catch
-        {
-        }
-    }
-
-    private static void LogWarning(Exception exception, string message, params object?[] args)
-    {
-        try
-        {
-            SharedStatic.InstanceLogger?.LogWarning(exception, message, args);
-        }
-        catch
-        {
-        }
     }
 }

@@ -6,7 +6,6 @@ using System.Threading;
 using Hi3Helper.Plugin.Core;
 using Hi3Helper.Plugin.PGR.Management.Api;
 using Hi3Helper.Plugin.PGR.Utils;
-using Microsoft.Extensions.Logging;
 
 namespace Hi3Helper.Plugin.PGR.Management;
 
@@ -49,7 +48,7 @@ internal sealed class PgrFileHashCache
                 byte[] rawBytes = File.ReadAllBytes(CacheFilePath);
                 if (rawBytes.Length == 0)
                 {
-                    LogWarning("Hash cache file '{0}' is empty; starting with an empty cache.", CacheFilePath);
+                    PgrLog.Warn("Hash cache file '{0}' is empty; starting with an empty cache.", CacheFilePath);
                     return;
                 }
 
@@ -59,7 +58,7 @@ internal sealed class PgrFileHashCache
 
                 if (document is null)
                 {
-                    LogWarning("Hash cache file '{0}' deserialized to null; starting with an empty cache.", CacheFilePath);
+                    PgrLog.Warn("Hash cache file '{0}' deserialized to null; starting with an empty cache.", CacheFilePath);
                     return;
                 }
 
@@ -87,14 +86,14 @@ internal sealed class PgrFileHashCache
                     }
                     catch (InvalidDataException ex)
                     {
-                        LogWarning(ex, "Skipping unsafe hash cache entry key '{0}'.", pair.Key);
+                        PgrLog.Warn(ex, "Skipping unsafe hash cache entry key '{0}'.", pair.Key);
                     }
                 }
             }
             catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException)
             {
                 _entries.Clear();
-                LogWarning(ex, "Failed to read or parse hash cache file '{0}'; recovering with an empty cache.", CacheFilePath);
+                PgrLog.Warn(ex, "Failed to read or parse hash cache file '{0}'; recovering with an empty cache.", CacheFilePath);
             }
         }
     }
@@ -213,28 +212,6 @@ internal sealed class PgrFileHashCache
         lock (_syncLock)
         {
             return [.. _entries.Keys];
-        }
-    }
-
-    private static void LogWarning(string message, params object?[] args)
-    {
-        try
-        {
-            SharedStatic.InstanceLogger?.LogWarning(message, args);
-        }
-        catch
-        {
-        }
-    }
-
-    private static void LogWarning(Exception exception, string message, params object?[] args)
-    {
-        try
-        {
-            SharedStatic.InstanceLogger?.LogWarning(exception, message, args);
-        }
-        catch
-        {
         }
     }
 }

@@ -126,6 +126,5 @@ internal partial class PgrPluginSelfUpdate : PluginSelfUpdateBase, IDisposable
     private static HttpClient CreateDefaultUpdateHttpClient() =>
         new PluginHttpClientBuilder()
             .AllowRedirections()
-            .AllowUntrustedCert()
             .Create();
 }

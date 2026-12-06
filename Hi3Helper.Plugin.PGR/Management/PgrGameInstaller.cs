@@ -13,7 +13,6 @@ using Hi3Helper.Plugin.Core.Management;
 using Hi3Helper.Plugin.Core.Utility;
 using Hi3Helper.Plugin.PGR.Management.Api;
 using Hi3Helper.Plugin.PGR.Utils;
-using Microsoft.Extensions.Logging;
 
 namespace Hi3Helper.Plugin.PGR.Management;
 
@@ -440,7 +439,7 @@ internal partial class PgrGameInstaller : GameInstallerBase, IDisposable
                             retryItems.Add(failedItem);
                         }
 
-                        TryLogWarning("Retrying {0} failed resource download(s) after initial parallel pass.", retryItems.Count);
+                        PgrLog.Warn("Retrying {0} failed resource download(s) after initial parallel pass.", retryItems.Count);
                         var retryFailures = new ConcurrentBag<(ValidatedResourceItem Item, Exception Error)>();
 
                         await Parallel.ForEachAsync(
@@ -552,7 +551,7 @@ internal partial class PgrGameInstaller : GameInstallerBase, IDisposable
             }
             catch (Exception ex)
             {
-                TryLogWarning(ex, "Best-effort manifest lookup during uninstall failed; proceeding with tracked and known layout cleanup.");
+                PgrLog.Warn(ex, "Best-effort manifest lookup during uninstall failed; proceeding with tracked and known layout cleanup.");
             }
         }
 
@@ -1096,17 +1095,6 @@ internal partial class PgrGameInstaller : GameInstallerBase, IDisposable
 
             Directory.Delete(normalizedCurrent, recursive: false);
             current = Path.GetDirectoryName(normalizedCurrent);
-        }
-    }
-
-    private static void TryLogWarning(Exception exception, string message, params object?[] args)
-    {
-        try
-        {
-            SharedStatic.InstanceLogger?.LogWarning(exception, message, args);
-        }
-        catch
-        {
         }
     }
 

@@ -12,7 +12,7 @@ using System.Threading.Tasks;
 using Hi3Helper.Plugin.Core;
 using Hi3Helper.Plugin.Core.Utility;
 using Hi3Helper.Plugin.PGR.Management.Api;
-using Microsoft.Extensions.Logging;
+using Hi3Helper.Plugin.PGR.Utils;
 
 namespace Hi3Helper.Plugin.PGR.Management;
 
@@ -374,7 +374,7 @@ internal partial class PgrGameInstaller
                 if (response.StatusCode != HttpStatusCode.PartialContent)
                 {
                     string bodyPreview = await ReadBoundedErrorPreviewAsync(response, token).ConfigureAwait(false);
-                    TryLogWarning(
+                    PgrLog.Warn(
                         "Chunk GET failed HTTP {0} for '{1}' (range {2}-{3}). Body preview: {4}",
                         (int)response.StatusCode,
                         targetUri,
@@ -529,7 +529,7 @@ internal partial class PgrGameInstaller
             HttpStatusCode statusCode = response.StatusCode;
             string bodyPreview = await ReadBoundedErrorPreviewAsync(response, token).ConfigureAwait(false);
             response.Dispose();
-            TryLogWarning("Download GET failed HTTP {0} for '{1}'. Body preview: {2}", (int)statusCode, targetUri, bodyPreview);
+            PgrLog.Warn("Download GET failed HTTP {0} for '{1}'. Body preview: {2}", (int)statusCode, targetUri, bodyPreview);
             throw new HttpRequestException(
                 $"Download request failed with HTTP {(int)statusCode} for '{targetUri}'.",
                 null,
@@ -718,17 +718,6 @@ internal partial class PgrGameInstaller
         catch (Exception ex) when (ex is HttpRequestException or IOException or OperationCanceledException)
         {
             return string.Empty;
-        }
-    }
-
-    private static void TryLogWarning(string message, params object?[] args)
-    {
-        try
-        {
-            SharedStatic.InstanceLogger?.LogWarning(message, args);
-        }
-        catch
-        {
         }
     }
 

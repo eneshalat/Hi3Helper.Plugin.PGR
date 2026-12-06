@@ -15,7 +15,6 @@ using Hi3Helper.Plugin.PGR.Management.Api;
 using Hi3Helper.Plugin.PGR.Management.PresetConfig;
 using Hi3Helper.Plugin.PGR.Management.Settings;
 using Hi3Helper.Plugin.PGR.Utils;
-using Microsoft.Extensions.Logging;
 using Microsoft.Win32;
 
 namespace Hi3Helper.Plugin.PGR.Management;
@@ -406,7 +405,6 @@ internal partial class PgrGameManager : GameManagerBase, IDisposable
         new PluginHttpClientBuilder()
             .SetAllowedDecompression(DecompressionMethods.None)
             .AllowRedirections()
-            .AllowUntrustedCert()
             .AllowCookies()
             .Create();
 
@@ -570,7 +568,7 @@ internal partial class PgrGameManager : GameManagerBase, IDisposable
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
                 {
-                    TryLogWarning(ex, "Registry probe failed for {0}/{1}.", hive, view);
+                    PgrLog.Warn(ex, "Registry probe failed for {0}/{1}.", hive, view);
                 }
             }
         }
@@ -894,16 +892,5 @@ internal partial class PgrGameManager : GameManagerBase, IDisposable
         }
 
         return false;
-    }
-
-    private static void TryLogWarning(Exception exception, string message, params object?[] args)
-    {
-        try
-        {
-            SharedStatic.InstanceLogger?.LogWarning(exception, message, args);
-        }
-        catch
-        {
-        }
     }
 }

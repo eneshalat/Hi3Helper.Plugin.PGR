@@ -7,15 +7,12 @@ using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
-using System.Runtime.InteropServices.Marshalling;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Hi3Helper.Plugin.Core;
 using Hi3Helper.Plugin.Core.Management;
-using Hi3Helper.Plugin.Core.Management.PresetConfig;
-using Hi3Helper.Plugin.Core.Update;
 using Hi3Helper.Plugin.PGR.Management;
 using Hi3Helper.Plugin.PGR.Management.Api;
 using Hi3Helper.Plugin.PGR.Management.PresetConfig;
@@ -328,7 +325,7 @@ public sealed partial class InstallerDownloadAndThrottleTests : IDisposable
     [Fact]
     public async Task SpeedLimiterAndPerFileProgress_UnmanagedCallbacksInvokedEndToEnd()
     {
-        TestExports.EnsureInitialized();
+        RuntimeHelpers.RunClassConstructor(typeof(Exports).TypeHandle);
 
         await using var server = new MockKuroServer();
         byte[] payload = CreateDeterministicBytes(96 * 1024, 55);
@@ -1551,40 +1548,5 @@ public sealed partial class InstallerDownloadAndThrottleTests : IDisposable
         {
             _perFileEvents.Enqueue((progress->PerFileDownloadedBytes, progress->PerFileTotalBytes));
         }
-    }
-
-    private sealed class TestExports : SharedStaticV1Ext<TestExports>
-    {
-        static TestExports()
-        {
-            Load<TestPlugin>(new GameVersion(0, 1, 0, 0));
-        }
-
-        public static void EnsureInitialized()
-        {
-        }
-    }
-
-    [GeneratedComClass]
-    private sealed partial class TestPlugin : PluginBase
-    {
-        private static readonly DateTime CreationDate = new(2026, 12, 6, 0, 0, 0, DateTimeKind.Utc);
-
-        public override void GetPluginName(out string result) => result = "TestPlugin";
-        public override void GetPluginDescription(out string result) => result = "Test";
-        public override void GetPluginAuthor(out string result) => result = "Test";
-
-        public override unsafe void GetPluginCreationDate(out DateTime* result)
-        {
-            fixed (DateTime* p = &CreationDate)
-            {
-                result = p;
-            }
-        }
-
-        public override void GetPresetConfigCount(out int count) => count = 0;
-
-        public override void GetPresetConfig(int index, out IPluginPresetConfig result) =>
-            throw new ArgumentOutOfRangeException(nameof(index));
     }
 }

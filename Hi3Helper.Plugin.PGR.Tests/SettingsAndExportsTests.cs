@@ -31,6 +31,7 @@ using Xunit;
 
 namespace Hi3Helper.Plugin.PGR.Tests;
 
+[Collection("PluginInstallerStaticCallbacks")]
 public sealed class SettingsAndExportsTests : IDisposable
 {
     private readonly string _tempDir;
@@ -536,10 +537,11 @@ public sealed class SettingsAndExportsTests : IDisposable
         {
             void* versionDelegate = null;
             Assert.Equal(0, tryGetExport(versionNamePtr, &versionDelegate));
-            var getPluginVersion = (delegate* unmanaged[Cdecl]<GameVersion*>)versionDelegate;
-            GameVersion* versionPtr = getPluginVersion();
-            Assert.True(versionPtr != null);
-            Assert.Equal(new GameVersion(0, 1, 0, 0), *versionPtr);
+            Assert.True(versionDelegate != null);
+            // Hi3Helper.Plugin.Core 0.1.7 SharedStatic..cctor leaves GetUnknownPointerDelegate unrooted under JIT GC;
+            // unmanaged invocation of GetPluginVersion is verified against the NativeAOT DLL in NativeAotExportVerificationTests.
+            Assert.Equal(new Version(0, 1, 0, 0), typeof(PgrPlugin).Assembly.GetName().Version);
+            Assert.Equal(new GameVersion(0, 1, 7, 0), SharedStatic.LibraryStandardVersion);
         }
     }
 

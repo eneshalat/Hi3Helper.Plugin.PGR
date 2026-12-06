@@ -10,7 +10,7 @@
     <Description>This library is a plugin for adding support for the game "Punishing: Gray Raven" into Collapse Launcher</Description>
     <AssemblyTitle>Punishing: Gray Raven Plugin</AssemblyTitle>
     <Company>Collapse Project Team</Company>
-    <Authors>$(Company), Community</Authors>
+    <Authors>eneshalat, $(Company)</Authors>
     <Copyright>Copyright 2022-2026 $(Company)</Copyright>
     <ApplicationIcon>icon.ico</ApplicationIcon>
     <Deterministic>true</Deterministic>

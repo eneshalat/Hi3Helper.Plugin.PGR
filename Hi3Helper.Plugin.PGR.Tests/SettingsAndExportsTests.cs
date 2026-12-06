@@ -125,7 +125,7 @@ public sealed class SettingsAndExportsTests : IDisposable
 
         Assert.Equal("Punishing: Gray Raven Plugin", name);
         Assert.Equal("A plugin for Punishing: Gray Raven in Collapse Launcher", description);
-        Assert.Equal("Collapse Project Team, Community", author);
+        Assert.Equal("eneshalat, Collapse Project Team", author);
         Assert.True(creationDatePtr != null);
         Assert.Equal(new DateTime(2026, 12, 6, 0, 0, 0, DateTimeKind.Utc), *creationDatePtr);
         Assert.Equal(PgrAssets.GetPluginAppIconBase64(), iconUrl);
@@ -184,10 +184,8 @@ public sealed class SettingsAndExportsTests : IDisposable
         using var defaultUpdater = new TestableSelfUpdate(store);
 
         string[] defaultUrls = defaultUpdater.GetConfiguredCdnUrls();
-        Assert.Equal(5, defaultUrls.Length);
-        Assert.All(defaultUrls, url => Assert.Contains("inhouse-plugin/pgr/", url, StringComparison.Ordinal));
-        Assert.Equal("https://r2.bagelnl.my.id/cl-cdn/inhouse-plugin/pgr/", defaultUrls[0]);
-        Assert.Equal("https://cdn.collapselauncher.com/cl-cdn/inhouse-plugin/pgr/", defaultUrls[1]);
+        Assert.Single(defaultUrls);
+        Assert.Equal("https://github.com/eneshalat/Hi3Helper.Plugin.PGR/releases/latest/download/", defaultUrls[0]);
 
         store.SavePresetSettings(
             PgrRegionDefinition.Global.ProfileName,
@@ -199,9 +197,9 @@ public sealed class SettingsAndExportsTests : IDisposable
         using var overrideUpdater = new TestableSelfUpdate(store);
         string[] overriddenUrls = overrideUpdater.GetConfiguredCdnUrls();
 
-        Assert.Equal(6, overriddenUrls.Length);
+        Assert.Equal(2, overriddenUrls.Length);
         Assert.Equal("https://127.0.0.1:9999/custom-pgr-update/", overriddenUrls[0]);
-        Assert.Equal("https://r2.bagelnl.my.id/cl-cdn/inhouse-plugin/pgr/", overriddenUrls[1]);
+        Assert.Equal("https://github.com/eneshalat/Hi3Helper.Plugin.PGR/releases/latest/download/", overriddenUrls[1]);
 
         using HttpClient callerHttp = CreateNoAutoDecompressHttpClient();
         using (var nonOwningUpdater = new PgrPluginSelfUpdate(store, callerHttp))

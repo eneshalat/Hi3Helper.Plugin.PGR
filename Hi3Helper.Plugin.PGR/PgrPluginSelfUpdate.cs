@@ -16,11 +16,7 @@ internal partial class PgrPluginSelfUpdate : PluginSelfUpdateBase, IDisposable
 {
     private static readonly string[] DefaultCdnMirrors =
     [
-        "https://r2.bagelnl.my.id/cl-cdn/inhouse-plugin/pgr/",
-        "https://cdn.collapselauncher.com/cl-cdn/inhouse-plugin/pgr/",
-        "https://github.com/CollapseLauncher/CollapseLauncher-ReleaseRepo/raw/main/inhouse-plugin/pgr/",
-        "https://gitlab.com/bagusnl/CollapseLauncher-ReleaseRepo/-/raw/main/inhouse-plugin/pgr/",
-        "https://cnb.cool/CollapseLauncher/ReleaseRepo/-/git/raw/main/inhouse-plugin/pgr/"
+        "https://github.com/eneshalat/Hi3Helper.Plugin.PGR/releases/latest/download/"
     ];
 
     private readonly PgrPluginSettingsStore _settingsStore;

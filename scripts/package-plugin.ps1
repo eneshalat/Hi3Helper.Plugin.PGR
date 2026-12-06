@@ -172,6 +172,86 @@ $copiedZips = @()
 foreach ($zip in $zipFiles) {
     $zipDest = Join-Path $resolvedOutputDir $zip.Name
     Copy-Item -Path $zip.FullName -Destination $zipDest -Force
+
+    # PluginPackerAndIndexer 1.3 calls ZstandardStream.Flush() instead of Dispose(),
+    # leaving .zstd entries without an end-of-frame trailer. Verify and repack via .NET 11.
+    $repackScript = Join-Path $publishDir "repack-zstd.fsx"
+    @'
+open System
+open System.IO
+open System.IO.Compression
+
+let args = fsi.CommandLineArgs
+let zipPath = args.[1]
+let srcDir = args.[2]
+
+let needsRepack =
+    use za = ZipFile.OpenRead(zipPath)
+    za.Entries
+    |> Seq.exists (fun e ->
+        if not (e.FullName.EndsWith(".zstd", StringComparison.OrdinalIgnoreCase)) then false
+        else
+            try
+                use es = e.Open()
+                use zs = new ZstandardStream(es, CompressionMode.Decompress)
+                zs.CopyTo(Stream.Null)
+                false
+            with _ -> true)
+
+if needsRepack then
+    let entrySpecs =
+        use za = ZipFile.OpenRead(zipPath)
+        za.Entries
+        |> Seq.map (fun e -> e.FullName, e.LastWriteTime)
+        |> Seq.toList
+
+    let tempZip = zipPath + ".tmp"
+    if File.Exists(tempZip) then File.Delete(tempZip)
+
+    do
+        use fs = File.Create(tempZip)
+        use za = new ZipArchive(fs, ZipArchiveMode.Create, false, System.Text.Encoding.UTF8)
+        for (entryName, lastWrite) in entrySpecs do
+            let isZstd = entryName.EndsWith(".zstd", StringComparison.OrdinalIgnoreCase)
+            let rawName = if isZstd then entryName.Substring(0, entryName.Length - 5) else entryName
+            let srcPath = Path.Combine(srcDir, rawName)
+            if not (File.Exists(srcPath)) then
+                failwithf "Source file '%s' missing for archive entry '%s'." srcPath entryName
+            if isZstd then
+                use compressed = new MemoryStream()
+                do
+                    use zs = new ZstandardStream(compressed, CompressionLevel.SmallestSize, leaveOpen = true)
+                    use src = File.OpenRead(srcPath)
+                    src.CopyTo(zs)
+                compressed.Position <- 0L
+                let entry = za.CreateEntry(entryName, CompressionLevel.NoCompression)
+                entry.LastWriteTime <- lastWrite
+                use es = entry.Open()
+                compressed.CopyTo(es)
+            else
+                let entry = za.CreateEntry(entryName, CompressionLevel.SmallestSize)
+                entry.LastWriteTime <- lastWrite
+                use es = entry.Open()
+                use src = File.OpenRead(srcPath)
+                src.CopyTo(es)
+
+    File.Move(tempZip, zipPath, overwrite = true)
+
+    use verifyZa = ZipFile.OpenRead(zipPath)
+    for e in verifyZa.Entries do
+        if e.FullName.EndsWith(".zstd", StringComparison.OrdinalIgnoreCase) then
+            use es = e.Open()
+            use zs = new ZstandardStream(es, CompressionMode.Decompress)
+            zs.CopyTo(Stream.Null)
+    printfn "Repacked and verified .zstd entries in %s" (Path.GetFileName(zipPath))
+'@ | Set-Content -Path $repackScript -Encoding UTF8
+
+    dotnet fsi $repackScript $zipDest $publishDir | Out-Host
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to verify/repack .zstd entries in '$zipDest' (exit code $LASTEXITCODE)."
+    }
+    Remove-Item -Path $repackScript -Force -ErrorAction SilentlyContinue
+
     $copiedZips += $zipDest
 }
 

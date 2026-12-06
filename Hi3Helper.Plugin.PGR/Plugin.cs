@@ -39,7 +39,7 @@ public partial class PgrPlugin : PluginBase, IDisposable
         result = "A plugin for Punishing: Gray Raven in Collapse Launcher";
 
     public override void GetPluginAuthor(out string result) =>
-        result = "Collapse Project Team, Community";
+        result = "eneshalat, Collapse Project Team";
 
     public override unsafe void GetPluginCreationDate(out DateTime* result) =>
         result = CreationDatePtr;

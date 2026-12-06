@@ -80,6 +80,15 @@ internal partial class PgrLauncherApiMedia : LauncherApiMediaBase, IDisposable
 
     internal Task<int> InitializeAsync(CancellationToken token) => InitAsync(token);
 
+    internal void Revive()
+    {
+        using (ThisInstanceLock.EnterScope())
+        {
+            _disposed = false;
+            IsDisposed = false;
+        }
+    }
+
     internal Task DownloadAssetInternalAsync(string fileUrl, System.IO.Stream outputStream, CancellationToken token) =>
         DownloadAssetAsyncInner(ApiResponseHttpClient, fileUrl, outputStream, PluginDisposableMemory<byte>.Empty, static (_, _, _) => { }, token);
 

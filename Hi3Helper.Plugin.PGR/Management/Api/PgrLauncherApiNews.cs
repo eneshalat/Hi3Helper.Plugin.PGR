@@ -82,6 +82,15 @@ internal partial class PgrLauncherApiNews : LauncherApiNewsBase, IDisposable
 
     internal Task<int> InitializeAsync(CancellationToken token) => InitAsync(token);
 
+    internal void Revive()
+    {
+        using (ThisInstanceLock.EnterScope())
+        {
+            _disposed = false;
+            IsDisposed = false;
+        }
+    }
+
     internal void InvalidateCache()
     {
         using (ThisInstanceLock.EnterScope())

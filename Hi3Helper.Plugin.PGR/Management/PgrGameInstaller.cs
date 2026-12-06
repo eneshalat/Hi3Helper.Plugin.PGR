@@ -79,6 +79,8 @@ internal partial class PgrGameInstaller : GameInstallerBase, IDisposable
 
     internal Task<int> InitializeAsync(CancellationToken token) => InitAsync(token);
 
+    internal void Revive() => EnsureActive();
+
     internal Task<long> GetGameSizeInternalAsync(GameInstallerKind kind, CancellationToken token) =>
         GetGameSizeAsyncInner(kind, token);
 

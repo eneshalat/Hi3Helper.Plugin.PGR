@@ -127,6 +127,15 @@ internal partial class PgrGameManager : GameManagerBase, IDisposable
 
     internal Task<int> InitializeAsync(CancellationToken token) => InitAsync(token);
 
+    internal void Revive()
+    {
+        using (ThisInstanceLock.EnterScope())
+        {
+            _disposed = false;
+            IsDisposed = false;
+        }
+    }
+
     internal Task<string?> FindExistingInstallPathInternalAsync(CancellationToken token) =>
         FindExistingInstallPathAsyncInner(token);
 

@@ -206,17 +206,20 @@ public sealed class SettingsAndExportsTests : IDisposable
     }
 
     [Fact]
-    public void PgrPresetConfigBase_Dispose_FreesGameInstallerAndAllComponents()
+    public async Task PgrPresetConfigBase_Dispose_FreesGameInstallerAndAllComponents()
     {
         var store = new PgrPluginSettingsStore(_settingsDir);
         using HttpClient httpClient = CreateNoAutoDecompressHttpClient();
         var preset = new PgrGlobalPresetConfig(store, httpClient);
+
+        Assert.Equal(0, await preset.InitializeAsync(CancellationToken.None));
 
         var installer = Assert.IsType<PgrGameInstaller>(preset.GameInstaller);
         var gm = Assert.IsType<PgrGameManager>(preset.GameManager);
         var media = Assert.IsType<PgrLauncherApiMedia>(preset.LauncherApiMedia);
         var news = Assert.IsType<PgrLauncherApiNews>(preset.LauncherApiNews);
 
+        gm.SetGamePath(_gameDir);
         preset.Dispose();
 
         Assert.True(installer.IsInstanceDisposed);
@@ -224,10 +227,18 @@ public sealed class SettingsAndExportsTests : IDisposable
         Assert.True(media.IsInstanceDisposed);
         Assert.True(news.IsInstanceDisposed);
 
-        // Subsequent getters lazily recreate fresh, non-disposed instances for Collapse region/plugin reloads.
-        var recreatedInstaller = Assert.IsType<PgrGameInstaller>(preset.GameInstaller);
-        Assert.NotSame(installer, recreatedInstaller);
-        Assert.False(recreatedInstaller.IsInstanceDisposed);
+        // Subsequent getters revive the same instances so cached GameManager and GameInstaller stay paired
+        // and SetGamePath survives Collapse preset Free() + reload cycles.
+        var revivedInstaller = Assert.IsType<PgrGameInstaller>(preset.GameInstaller);
+        var revivedGm = Assert.IsType<PgrGameManager>(preset.GameManager);
+        Assert.Same(installer, revivedInstaller);
+        Assert.Same(gm, revivedGm);
+        Assert.Same(revivedGm, revivedInstaller.GameManagerInstance);
+        Assert.False(revivedInstaller.IsInstanceDisposed);
+        Assert.False(revivedGm.IsInstanceDisposed);
+
+        revivedGm.GetGamePath(out string? persistedPath);
+        Assert.Equal(_gameDir, persistedPath);
         preset.Dispose();
     }
 
@@ -592,7 +603,7 @@ public sealed class SettingsAndExportsTests : IDisposable
 
         preset.comGet_LauncherApiMedia(out ILauncherApiMedia? media2);
         var typedMedia2 = Assert.IsType<PgrLauncherApiMedia>(media2);
-        Assert.NotSame(media1, media2);
+        Assert.Same(media1, media2);
         Assert.False(typedMedia2.IsInstanceDisposed);
         await typedMedia2.InitializeAsync(CancellationToken.None);
 

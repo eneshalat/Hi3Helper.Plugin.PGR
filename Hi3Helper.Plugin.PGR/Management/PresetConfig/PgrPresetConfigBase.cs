@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.IO;
 using System.Net.Http;
 using System.Runtime.InteropServices.Marshalling;
+using System.Threading;
+using System.Threading.Tasks;
 using Hi3Helper.Plugin.Core.Management;
 using Hi3Helper.Plugin.Core.Management.Api;
 using Hi3Helper.Plugin.Core.Management.PresetConfig;
@@ -169,6 +171,18 @@ internal abstract partial class PgrPresetConfigBase : PluginPresetConfigBase, ID
         }
     }
 
+    internal Task<int> InitializeAsync(CancellationToken token) => InitAsync(token);
+
+    protected override Task<int> InitAsync(CancellationToken token)
+    {
+        using (ThisInstanceLock.EnterScope())
+        {
+            IsDisposed = false;
+        }
+
+        return Task.FromResult(0);
+    }
+
     internal void InvalidateApiCaches()
     {
         using (ThisInstanceLock.EnterScope())
@@ -209,15 +223,6 @@ internal abstract partial class PgrPresetConfigBase : PluginPresetConfigBase, ID
             _launcherApiNews?.Free();
             _gameManager?.Free();
 
-            _gameInstaller = null;
-            _typedGameInstaller = null;
-            _launcherApiMedia = null;
-            _typedLauncherApiMedia = null;
-            _launcherApiNews = null;
-            _typedLauncherApiNews = null;
-            _gameManager = null;
-            _typedGameManager = null;
-
             _sharedApiHttpClient?.Dispose();
             _sharedApiHttpClient = null;
 
@@ -242,10 +247,14 @@ internal abstract partial class PgrPresetConfigBase : PluginPresetConfigBase, ID
     private ILauncherApiMedia EnsureLauncherApiMediaUnlocked()
     {
         IsDisposed = false;
-        if (_launcherApiMedia is null || (_launcherApiMedia is PgrLauncherApiMedia media && media.IsInstanceDisposed))
+        if (_launcherApiMedia is null)
         {
             _typedLauncherApiMedia = new PgrLauncherApiMedia(Region, SettingsStore, GetOrCreateSharedApiHttpClient);
             _launcherApiMedia = _typedLauncherApiMedia;
+        }
+        else if (_launcherApiMedia is PgrLauncherApiMedia media && media.IsInstanceDisposed)
+        {
+            media.Revive();
         }
 
         return _launcherApiMedia;
@@ -254,10 +263,14 @@ internal abstract partial class PgrPresetConfigBase : PluginPresetConfigBase, ID
     private ILauncherApiNews EnsureLauncherApiNewsUnlocked()
     {
         IsDisposed = false;
-        if (_launcherApiNews is null || (_launcherApiNews is PgrLauncherApiNews news && news.IsInstanceDisposed))
+        if (_launcherApiNews is null)
         {
             _typedLauncherApiNews = new PgrLauncherApiNews(Region, SettingsStore, GetOrCreateSharedApiHttpClient);
             _launcherApiNews = _typedLauncherApiNews;
+        }
+        else if (_launcherApiNews is PgrLauncherApiNews news && news.IsInstanceDisposed)
+        {
+            news.Revive();
         }
 
         return _launcherApiNews;
@@ -266,11 +279,16 @@ internal abstract partial class PgrPresetConfigBase : PluginPresetConfigBase, ID
     private PgrGameManager EnsureGameManagerUnlocked()
     {
         IsDisposed = false;
-        if (_gameManager is null || (_gameManager is PgrGameManager gm && gm.IsInstanceDisposed))
+        if (_gameManager is null)
         {
             _typedGameManager = new PgrGameManager(Region, SettingsStore, GetOrCreateSharedApiHttpClient);
             _gameManager = _typedGameManager;
             return _typedGameManager;
+        }
+
+        if (_gameManager is PgrGameManager gm && gm.IsInstanceDisposed)
+        {
+            gm.Revive();
         }
 
         return _typedGameManager ??= new PgrGameManager(Region, SettingsStore, GetOrCreateSharedApiHttpClient);
@@ -281,7 +299,7 @@ internal abstract partial class PgrPresetConfigBase : PluginPresetConfigBase, ID
         IsDisposed = false;
         PgrGameManager manager = EnsureGameManagerUnlocked();
         if (_gameInstaller is null ||
-            (_gameInstaller is PgrGameInstaller inst && (inst.IsInstanceDisposed || !ReferenceEquals(inst.GameManagerInstance, manager))))
+            (_gameInstaller is PgrGameInstaller inst && !ReferenceEquals(inst.GameManagerInstance, manager)))
         {
             if (_gameInstaller is PgrGameInstaller stale && !stale.IsInstanceDisposed)
             {
@@ -290,6 +308,10 @@ internal abstract partial class PgrPresetConfigBase : PluginPresetConfigBase, ID
 
             _typedGameInstaller = new PgrGameInstaller(manager, _httpClientOverride);
             _gameInstaller = _typedGameInstaller;
+        }
+        else if (_gameInstaller is PgrGameInstaller existing && existing.IsInstanceDisposed)
+        {
+            existing.Revive();
         }
 
         return _gameInstaller;

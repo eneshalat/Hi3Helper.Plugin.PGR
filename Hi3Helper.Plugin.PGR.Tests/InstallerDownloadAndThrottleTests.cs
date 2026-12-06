@@ -1047,6 +1047,54 @@ public sealed partial class InstallerDownloadAndThrottleTests : IDisposable
         Assert.False(PgrGameManager.IsIncompleteInstallDirectory(_gameDir));
     }
 
+    [Fact]
+    public void IsInstalled_DoesNotRecursivelyScanPgrdlOnPropertyRead_WhileLoadConfigDetectsLegacyAndMarkersActImmediately()
+    {
+        File.WriteAllBytes(Path.Combine(_gameDir, "PGR.exe"), [0x4D, 0x5A]);
+        Directory.CreateDirectory(Path.Combine(_gameDir, "PGR_Data"));
+        File.WriteAllText(Path.Combine(_gameDir, "version.json"), "{package_version:4.9.1}", Encoding.UTF8);
+
+        using var http = new HttpClient();
+        var store = new PgrPluginSettingsStore(_settingsDir);
+        using var gm = new PgrGameManager(CreateMockRegion("https://cdn.example.invalid/"), store, http);
+
+        gm.SetGamePath(_gameDir);
+        gm.LoadConfig();
+
+        gm.IsGameInstalled(out bool initialInstalled);
+        Assert.True(initialInstalled);
+
+        string latePartial = Path.Combine(_gameDir, "PGR_Data", "late.pgrdl");
+        File.WriteAllBytes(latePartial, [1, 2, 3]);
+
+        gm.IsGameInstalled(out bool installedWithLatePartialBeforeLoadConfig);
+        Assert.True(installedWithLatePartialBeforeLoadConfig);
+
+        gm.LoadConfig();
+        gm.IsGameInstalled(out bool installedAfterLoadConfig);
+        gm.GetCurrentGameVersion(out GameVersion versionAfterLoadConfig);
+        Assert.False(installedAfterLoadConfig);
+        Assert.Equal(GameVersion.Empty, versionAfterLoadConfig);
+
+        File.Delete(latePartial);
+        gm.LoadConfig();
+        gm.IsGameInstalled(out bool installedAfterDeleteAndLoadConfig);
+        Assert.True(installedAfterDeleteAndLoadConfig);
+
+        string installingMarker = Path.Combine(_gameDir, PgrGameManager.InstallingMarkerFileName);
+        File.WriteAllBytes(installingMarker, []);
+        gm.IsGameInstalled(out bool installedWithMarker);
+        Assert.False(installedWithMarker);
+
+        File.Delete(installingMarker);
+        File.WriteAllText(
+            Path.Combine(_gameDir, "launcherDownloadConfig.json"),
+            """{"version":"4.9.1","reUseVersion":"","state":"downloading","isPreDownload":false}""",
+            Encoding.UTF8);
+        gm.IsGameInstalled(out bool installedWithDownloadingConfig);
+        Assert.False(installedWithDownloadingConfig);
+    }
+
     private sealed class DelegatingMockHandler(Func<HttpRequestMessage, Task<HttpResponseMessage>> responder) : HttpMessageHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)

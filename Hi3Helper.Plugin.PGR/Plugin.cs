@@ -18,6 +18,8 @@ public partial class PgrPlugin : PluginBase, IDisposable
     private readonly PgrPluginSettingsStore _settingsStore;
     private readonly PluginPresetConfigBase[] _presets;
     private PgrPluginSelfUpdate? _selfUpdaterInstance;
+    private string? _pluginAppIconBase64;
+    private string? _notificationPosterBase64;
     private int _disposed;
 
     public PgrPlugin()
@@ -43,10 +45,10 @@ public partial class PgrPlugin : PluginBase, IDisposable
         result = CreationDatePtr;
 
     public override void GetPluginAppIconUrl(out string result) =>
-        result = PgrAssets.GetEmbeddedIconDataUri();
+        result = _pluginAppIconBase64 ??= PgrAssets.GetPluginAppIconBase64();
 
     public override void GetNotificationPosterUrl(out string result) =>
-        result = string.Empty;
+        result = _notificationPosterBase64 ??= PgrAssets.GetNotificationPosterBase64();
 
     public override void GetPresetConfigCount(out int count) =>
         count = _presets.Length;

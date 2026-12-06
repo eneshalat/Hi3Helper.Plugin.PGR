@@ -1,9 +1,16 @@
+using System;
+
 namespace Hi3Helper.Plugin.PGR.Utils;
 
 internal static class PgrAssets
 {
-    private const string EmbeddedIconDataUri =
-        "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAAAXNSR0IArs4c6QAAAARnQU1BAACxjwv8YQUAAAAJcEhZcwAADsMAAA7DAcdvqGQAAAC0SURBVFhHYxCTkPs/kJgBXYDeGO6AawaOdMWjDsDrAJgYtTE2O0YdMOoAIh0Q+H/qlS//333AxFuK0dXixtjsoNgBIHx5eiAWPZgYmx0kOwBhGZKjrsz+74WhBxNjs4MCB8j995p+AxoKu/4XYejBxNjsoMABFf+3wKKBniGADRObELHZQaEDiAt6fHaQ7ABiUzw2jM2OUQcMFQdQB2OzY9QBow4YnA6gBx51AIYDBgoPuAMAZX/XQEIZbEIAAAAASUVORK5CYII=";
+    internal const string OfficialAppIconUrl =
+        "https://is1-ssl.mzstatic.com/image/thumb/Purple211/v4/f2/db/86/f2db8629-a697-d3a8-345c-16e1cc9c6f89/AppIcon-1x_U007emarketing-0-8-0-85-220-0.png/512x512bb.jpg";
 
-    public static string GetEmbeddedIconDataUri() => EmbeddedIconDataUri;
+    internal const string OfficialPosterUrl =
+        "https://zspms-alicdn-gamestarter.kurogame.net/launcher/clientUpload/pwzxiysqkrm93ow6h4.webp";
+
+    public static string GetPluginAppIconBase64() => Convert.ToBase64String(PgrImageData.PgrAppIconData);
+
+    public static string GetNotificationPosterBase64() => Convert.ToBase64String(PgrImageData.PgrPosterData);
 }

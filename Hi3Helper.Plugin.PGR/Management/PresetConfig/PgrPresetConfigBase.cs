@@ -81,9 +81,9 @@ internal abstract partial class PgrPresetConfigBase : PluginPresetConfigBase, ID
 
     public override string ZoneFullName => Region.ZoneFullName;
 
-    public override string ZoneLogoUrl => PgrAssets.GetEmbeddedIconDataUri();
+    public override string ZoneLogoUrl => PgrAssets.OfficialAppIconUrl;
 
-    public override string ZonePosterUrl => string.Empty;
+    public override string ZonePosterUrl => PgrAssets.OfficialPosterUrl;
 
     public override string ZoneHomePageUrl => Region.ZoneHomePageUrl;
 

@@ -30,10 +30,10 @@ internal sealed record PgrRegionDefinition(
         Language: "en",
         ZoneName: "Global",
         ZoneFullName: "Punishing: Gray Raven (Global)",
-        ZoneDescription: "Punishing: Gray Raven Global official server (G143).",
+        ZoneDescription: "Punishing: Gray Raven is a fast-paced 3D post-apocalyptic sci-fi action RPG. As the Commandant of the Gray Raven squad, lead your Constructs in high-speed tactical combat to reclaim Earth from the Punishing Virus.",
         ZoneHomePageUrl: "https://pgr.kurogame.net/",
         LauncherGameDirectoryName: "Punishing Gray Raven",
-        SupportedLanguages: ["en"],
+        SupportedLanguages: ["English", "Japanese", "Chinese", "Korean"],
         SocialLinks:
         [
             ("Official Website", "https://pgr.kurogame.net/"),
@@ -55,10 +55,10 @@ internal sealed record PgrRegionDefinition(
         Language: "zh-Hans",
         ZoneName: "CN Official",
         ZoneFullName: "战双帕弥什 (官服)",
-        ZoneDescription: "Punishing: Gray Raven Mainland China official server (G148).",
+        ZoneDescription: "Punishing: Gray Raven Mainland China official server (G148). Lead the Gray Raven Construct squad in high-speed 3D sci-fi action combat to reclaim Earth from the Punishing Virus.",
         ZoneHomePageUrl: "https://pns.kurogames.com/",
         LauncherGameDirectoryName: "Punishing Gray Raven",
-        SupportedLanguages: ["zh-Hans"],
+        SupportedLanguages: ["Chinese"],
         SocialLinks:
         [
             ("官方网站", "https://pns.kurogames.com/"),

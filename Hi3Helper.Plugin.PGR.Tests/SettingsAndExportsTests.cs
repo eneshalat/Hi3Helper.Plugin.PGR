@@ -116,6 +116,7 @@ public sealed class SettingsAndExportsTests : IDisposable
         plugin.GetPluginAuthor(out string author);
         plugin.GetPluginCreationDate(out DateTime* creationDatePtr);
         plugin.GetPluginAppIconUrl(out string iconUrl);
+        plugin.GetNotificationPosterUrl(out string posterUrl);
         plugin.GetPresetConfigCount(out int presetCount);
         plugin.GetPluginSelfUpdater(out IPluginSelfUpdate selfUpdater);
         plugin.GetPluginSelfUpdater(out IPluginSelfUpdate selfUpdaterAgain);
@@ -127,8 +128,10 @@ public sealed class SettingsAndExportsTests : IDisposable
         Assert.Equal("Collapse Project Team, Community", author);
         Assert.True(creationDatePtr != null);
         Assert.Equal(new DateTime(2026, 12, 6, 0, 0, 0, DateTimeKind.Utc), *creationDatePtr);
-        Assert.Equal(PgrAssets.GetEmbeddedIconDataUri(), iconUrl);
-        Assert.StartsWith("data:image/png;base64,", iconUrl, StringComparison.Ordinal);
+        Assert.Equal(PgrAssets.GetPluginAppIconBase64(), iconUrl);
+        Assert.Equal(PgrAssets.GetNotificationPosterBase64(), posterUrl);
+        Assert.False(iconUrl.StartsWith("data:", StringComparison.OrdinalIgnoreCase));
+        Assert.False(posterUrl.StartsWith("data:", StringComparison.OrdinalIgnoreCase));
 
         Assert.Equal(2, presetCount);
 
@@ -141,6 +144,8 @@ public sealed class SettingsAndExportsTests : IDisposable
             globalPreset.comGet_GameExecutableName(out string globalExe);
             globalPreset.comGet_LauncherGameDirectoryName(out string globalDirName);
             globalPreset.comGet_GameMainLanguage(out string globalLang);
+            globalPreset.comGet_ZoneLogoUrl(out string globalLogoUrl);
+            globalPreset.comGet_ZonePosterUrl(out string globalPosterUrl);
 
             cnPreset.comGet_ProfileName(out string cnProfile);
             cnPreset.comGet_GameExecutableName(out string cnExe);
@@ -150,6 +155,8 @@ public sealed class SettingsAndExportsTests : IDisposable
             Assert.Equal("PGR.exe", globalExe);
             Assert.Equal("Punishing Gray Raven", globalDirName);
             Assert.Equal("en", globalLang);
+            Assert.Equal(PgrAssets.OfficialAppIconUrl, globalLogoUrl);
+            Assert.Equal(PgrAssets.OfficialPosterUrl, globalPosterUrl);
 
             Assert.Equal("PgrCn", cnProfile);
             Assert.Equal("PGR.exe", cnExe);

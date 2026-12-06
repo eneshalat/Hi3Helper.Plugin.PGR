@@ -190,15 +190,21 @@ public sealed class VersionDetectionAndCompareTests : IDisposable
     }
 
     [Fact]
-    public void GetEmbeddedIconDataUri_ReturnsValidPngDataUri()
+    public void PgrAssets_ReturnsValidRawBase64JpegIconAndPoster()
     {
-        string uri = PgrAssets.GetEmbeddedIconDataUri();
-        const string prefix = "data:image/png;base64,";
-        Assert.StartsWith(prefix, uri, StringComparison.Ordinal);
+        string iconBase64 = PgrAssets.GetPluginAppIconBase64();
+        string posterBase64 = PgrAssets.GetNotificationPosterBase64();
 
-        byte[] pngBytes = Convert.FromBase64String(uri[prefix.Length..]);
-        Assert.True(pngBytes.Length > 32);
-        Assert.Equal([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A], pngBytes[..8]);
+        Assert.False(iconBase64.StartsWith("data:", StringComparison.OrdinalIgnoreCase));
+        Assert.False(posterBase64.StartsWith("data:", StringComparison.OrdinalIgnoreCase));
+
+        byte[] iconBytes = Convert.FromBase64String(iconBase64);
+        byte[] posterBytes = Convert.FromBase64String(posterBase64);
+
+        Assert.True(iconBytes.Length > 10_000);
+        Assert.True(posterBytes.Length > 10_000);
+        Assert.Equal([0xFF, 0xD8, 0xFF], iconBytes[..3]);
+        Assert.Equal([0xFF, 0xD8, 0xFF], posterBytes[..3]);
     }
 
     private string CreateCaseDir(string name)

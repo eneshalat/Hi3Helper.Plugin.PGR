@@ -146,10 +146,12 @@ public sealed class SettingsAndExportsTests : IDisposable
             globalPreset.comGet_GameMainLanguage(out string globalLang);
             globalPreset.comGet_ZoneLogoUrl(out string globalLogoUrl);
             globalPreset.comGet_ZonePosterUrl(out string globalPosterUrl);
+            globalPreset.comGet_ReleaseChannel(out GameReleaseChannel globalReleaseChannel);
 
             cnPreset.comGet_ProfileName(out string cnProfile);
             cnPreset.comGet_GameExecutableName(out string cnExe);
             cnPreset.comGet_GameMainLanguage(out string cnLang);
+            cnPreset.comGet_ReleaseChannel(out GameReleaseChannel cnReleaseChannel);
 
             Assert.Equal("PgrGlobal", globalProfile);
             Assert.Equal("PGR.exe", globalExe);
@@ -157,6 +159,8 @@ public sealed class SettingsAndExportsTests : IDisposable
             Assert.Equal("en", globalLang);
             Assert.Equal(PgrAssets.OfficialAppIconUrl, globalLogoUrl);
             Assert.Equal(PgrAssets.OfficialPosterUrl, globalPosterUrl);
+            Assert.Equal(GameReleaseChannel.OpenBeta, globalReleaseChannel);
+            Assert.Equal(GameReleaseChannel.OpenBeta, cnReleaseChannel);
 
             Assert.Equal("PgrCn", cnProfile);
             Assert.Equal("PGR.exe", cnExe);

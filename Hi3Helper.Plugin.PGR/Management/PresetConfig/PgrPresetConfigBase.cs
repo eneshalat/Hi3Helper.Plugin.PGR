@@ -87,7 +87,7 @@ internal abstract partial class PgrPresetConfigBase : PluginPresetConfigBase, ID
 
     public override string ZoneHomePageUrl => Region.ZoneHomePageUrl;
 
-    public override GameReleaseChannel ReleaseChannel => GameReleaseChannel.Public;
+    public override GameReleaseChannel ReleaseChannel => GameReleaseChannel.OpenBeta;
 
     public override string GameMainLanguage => Region.Language;
 

@@ -2,7 +2,10 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.Marshalling;
+using Hi3Helper.Plugin.Core;
 using Hi3Helper.Plugin.Core.Management;
+using Hi3Helper.Plugin.Core.Management.PresetConfig;
 using Xunit;
 
 namespace Hi3Helper.Plugin.PGR.Tests;
@@ -114,6 +117,86 @@ public sealed class NativeAotExportVerificationTests
 
         var freePlugin = (delegate* unmanaged[Cdecl]<void>)resolved["FreePlugin"];
         freePlugin();
+    }
+
+    [Fact]
+    public unsafe void NativeAot_PublishedDll_SourceGenJsonRoundTripThroughComGameManager()
+    {
+        string? repoRoot = FindRepoRoot();
+        bool requireAotDll = string.Equals(
+            Environment.GetEnvironmentVariable("PGR_REQUIRE_AOT_DLL"),
+            "1",
+            StringComparison.Ordinal);
+
+        string? dllPath = repoRoot is null ? null : Path.Combine(repoRoot, "publish", "Release", "PGR.dll");
+        if (dllPath is null || !File.Exists(dllPath))
+        {
+            if (requireAotDll)
+            {
+                Assert.Fail($"NativeAOT binary was not found at '{dllPath}' while PGR_REQUIRE_AOT_DLL=1.");
+            }
+
+            return;
+        }
+
+        nint moduleHandle = NativeLibrary.Load(dllPath);
+        nint tryGetApiExportAddr = NativeLibrary.GetExport(moduleHandle, "TryGetApiExport");
+        var tryGetApiExport = (delegate* unmanaged[Cdecl]<char*, void**, int>)tryGetApiExportAddr;
+
+        void* getPluginPtr = null;
+        void* freePluginPtr = null;
+        fixed (char* getPluginName = "GetPlugin")
+        {
+            Assert.Equal(0, tryGetApiExport(getPluginName, &getPluginPtr));
+        }
+
+        fixed (char* freePluginName = "FreePlugin")
+        {
+            Assert.Equal(0, tryGetApiExport(freePluginName, &freePluginPtr));
+        }
+
+        var getPlugin = (delegate* unmanaged[Cdecl]<nint>)getPluginPtr;
+        var freePlugin = (delegate* unmanaged[Cdecl]<void>)freePluginPtr;
+
+        string tempDir = Path.Combine(Path.GetTempPath(), $"pgr-aot-json-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(Path.Combine(tempDir, "PGR_Data"));
+        File.WriteAllBytes(Path.Combine(tempDir, "PGR.exe"), [0x4D, 0x5A]);
+
+        try
+        {
+            nint pluginUnknown = getPlugin();
+            Assert.NotEqual(nint.Zero, pluginUnknown);
+
+            IPlugin plugin = ComInterfaceMarshaller<IPlugin>.ConvertToManaged((void*)pluginUnknown)!;
+            Marshal.Release(pluginUnknown);
+
+            plugin.GetPresetConfig(0, out IPluginPresetConfig preset);
+            preset.comGet_GameManager(out IGameManager? gm);
+            Assert.NotNull(gm);
+
+            gm.SetGamePath(tempDir);
+            var written = new GameVersion(4, 9, 1, 0);
+            gm.SetCurrentGameVersion(in written);
+            gm.SaveConfig();
+
+            Assert.True(File.Exists(Path.Combine(tempDir, "launcherDownloadConfig.json")));
+
+            gm.LoadConfig();
+            gm.GetCurrentGameVersion(out GameVersion loaded);
+            Assert.Equal(written, loaded);
+        }
+        finally
+        {
+            try
+            {
+                Directory.Delete(tempDir, recursive: true);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+            }
+
+            freePlugin();
+        }
     }
 
     private static string? FindRepoRoot()

@@ -19,6 +19,10 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <RdXmlFile Include="rd.xml" />
+  </ItemGroup>
+
+  <ItemGroup>
     <InternalsVisibleTo Include="Hi3Helper.Plugin.PGR.Tests" />
   </ItemGroup>
 

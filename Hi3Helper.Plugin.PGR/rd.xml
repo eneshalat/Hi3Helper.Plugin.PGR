@@ -1,0 +1,8 @@
+<Directives xmlns="http://schemas.microsoft.com/netfx/2013/01/metadata">
+  <Application>
+    <Assembly Name="System.Text.Json">
+      <Type Name="System.Text.Json.Serialization.JsonDerivedTypeAttribute[]" Dynamic="Required All" />
+      <Type Name="System.Text.Json.Serialization.JsonPolymorphicAttribute[]" Dynamic="Required All" />
+    </Assembly>
+  </Application>
+</Directives>

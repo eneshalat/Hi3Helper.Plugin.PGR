@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Net;
 using System.Net.Http;
+using System.Net.Http.Headers;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.Marshalling;
@@ -672,6 +673,337 @@ public sealed partial class InstallerDownloadAndThrottleTests : IDisposable
         Assert.Single(requestedRanges);
         Assert.Equal(payload, File.ReadAllBytes(destPath));
         Assert.Equal(payload.Length, aggregateTracked);
+        Assert.False(File.Exists(destPath + ".pgrdl"));
+    }
+
+    [Fact]
+    public async Task DownloadFileWithResume_ChunkedTransient503AndMidStreamDrop_RetriesSameChunkWithoutRestartingPriorChunks()
+    {
+        const int chunkSize = 16 * 1024;
+        byte[] payload = CreateDeterministicBytes(chunkSize * 3, 101);
+        string expectedFileMd5 = Md5Hex(payload);
+
+        var chunkInfos = new KuroChunkInfo[]
+        {
+            new() { Start = 0, End = chunkSize - 1, Md5 = Md5Hex(payload[..chunkSize]) },
+            new() { Start = chunkSize, End = (chunkSize * 2) - 1, Md5 = Md5Hex(payload[chunkSize..(chunkSize * 2)]) },
+            new() { Start = chunkSize * 2, End = (chunkSize * 3) - 1, Md5 = Md5Hex(payload[(chunkSize * 2)..]) }
+        };
+
+        var requestedRanges = new ConcurrentQueue<string>();
+        int chunk0Hits = 0;
+        int chunk1Hits = 0;
+        int chunk2Hits = 0;
+
+        using var handler = new DelegatingMockHandler(request =>
+        {
+            string range = request.Headers.Range?.ToString() ?? string.Empty;
+            requestedRanges.Enqueue(range);
+
+            if (range == $"bytes=0-{chunkSize - 1}")
+            {
+                Interlocked.Increment(ref chunk0Hits);
+                var resp = new HttpResponseMessage(HttpStatusCode.PartialContent)
+                {
+                    Content = new ByteArrayContent(payload[..chunkSize])
+                };
+                resp.Content.Headers.ContentRange = new ContentRangeHeaderValue(0, chunkSize - 1, payload.Length);
+                return Task.FromResult(resp);
+            }
+
+            if (range == $"bytes={chunkSize}-{(chunkSize * 2) - 1}")
+            {
+                int hit = Interlocked.Increment(ref chunk1Hits);
+                if (hit == 1)
+                {
+                    return Task.FromResult(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable));
+                }
+
+                // Second attempt yields 4096 bytes then throws mid-stream so next retry resumes from +4096.
+                const int partialBytes = 4096;
+                var partialResp = new HttpResponseMessage(HttpStatusCode.PartialContent)
+                {
+                    Content = new StreamContent(new PartialFailStream(payload[chunkSize..(chunkSize + partialBytes)]))
+                };
+                partialResp.Content.Headers.ContentRange = new ContentRangeHeaderValue(chunkSize, (chunkSize * 2) - 1, payload.Length);
+                return Task.FromResult(partialResp);
+            }
+
+            if (range == $"bytes={chunkSize + 4096}-{(chunkSize * 2) - 1}")
+            {
+                Interlocked.Increment(ref chunk1Hits);
+                var resumeResp = new HttpResponseMessage(HttpStatusCode.PartialContent)
+                {
+                    Content = new ByteArrayContent(payload[(chunkSize + 4096)..(chunkSize * 2)])
+                };
+                resumeResp.Content.Headers.ContentRange = new ContentRangeHeaderValue(chunkSize + 4096, (chunkSize * 2) - 1, payload.Length);
+                return Task.FromResult(resumeResp);
+            }
+
+            if (range == $"bytes={chunkSize * 2}-{(chunkSize * 3) - 1}")
+            {
+                Interlocked.Increment(ref chunk2Hits);
+                var resp = new HttpResponseMessage(HttpStatusCode.PartialContent)
+                {
+                    Content = new ByteArrayContent(payload[(chunkSize * 2)..])
+                };
+                resp.Content.Headers.ContentRange = new ContentRangeHeaderValue(chunkSize * 2, (chunkSize * 3) - 1, payload.Length);
+                return Task.FromResult(resp);
+            }
+
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.BadRequest));
+        });
+
+        using var http = new HttpClient(handler);
+        var store = new PgrPluginSettingsStore(_settingsDir);
+        using var gm = new PgrGameManager(CreateMockRegion("https://cdn.example.invalid/"), store, http);
+        using var installer = new PgrGameInstaller(gm, http, _cacheDir)
+        {
+            ChunkAttemptTimeout = TimeSpan.FromMilliseconds(150),
+            ChunkRetryDelay = TimeSpan.FromMilliseconds(10)
+        };
+
+        string destPath = Path.Combine(_gameDir, "chunked_retry.bin");
+        long aggregateTracked = 0;
+        await installer.DownloadFileWithResumeAsync(
+            ["https://cdn.example.invalid/"],
+            "files/chunked_retry.bin",
+            destPath,
+            payload.Length,
+            expectedFileMd5,
+            chunkInfos,
+            nint.Zero,
+            delta => Interlocked.Add(ref aggregateTracked, delta),
+            CancellationToken.None);
+
+        Assert.Equal(1, chunk0Hits);
+        Assert.Equal(3, chunk1Hits);
+        Assert.Equal(1, chunk2Hits);
+        Assert.Equal(
+            [
+                $"bytes=0-{chunkSize - 1}",
+                $"bytes={chunkSize}-{(chunkSize * 2) - 1}",
+                $"bytes={chunkSize}-{(chunkSize * 2) - 1}",
+                $"bytes={chunkSize + 4096}-{(chunkSize * 2) - 1}",
+                $"bytes={chunkSize * 2}-{(chunkSize * 3) - 1}"
+            ],
+            requestedRanges.ToArray());
+        Assert.Equal(payload, File.ReadAllBytes(destPath));
+        Assert.Equal(payload.Length, aggregateTracked);
+        Assert.False(File.Exists(destPath + ".pgrdl"));
+    }
+
+    [Fact]
+    public async Task DownloadFileWithResume_ChunkedStallTimeout_RetriesAndCompletes()
+    {
+        await using var server = new MockKuroServer();
+        const int chunkSize = 16 * 1024;
+        byte[] payload = CreateDeterministicBytes(chunkSize * 2, 107);
+        string expectedFileMd5 = Md5Hex(payload);
+
+        var chunkInfos = new KuroChunkInfo[]
+        {
+            new() { Start = 0, End = chunkSize - 1, Md5 = Md5Hex(payload[..chunkSize]) },
+            new() { Start = chunkSize, End = (chunkSize * 2) - 1, Md5 = Md5Hex(payload[chunkSize..]) }
+        };
+
+        int chunk0Hits = 0;
+        int chunk1Hits = 0;
+        var chunk0RetryArrived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var chunk1RetryArrived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        server.MapHandler("/files/stalled_chunked.bin", async ctx =>
+        {
+            string range = ctx.Request.Headers["Range"] ?? string.Empty;
+            if (range == $"bytes=0-{chunkSize - 1}")
+            {
+                int hit = Interlocked.Increment(ref chunk0Hits);
+                if (hit == 1)
+                {
+                    await Task.WhenAny(chunk0RetryArrived.Task, Task.Delay(2000)).ConfigureAwait(false);
+                    return;
+                }
+
+                chunk0RetryArrived.TrySetResult();
+                ctx.Response.StatusCode = (int)HttpStatusCode.PartialContent;
+                ctx.Response.Headers["Accept-Ranges"] = "bytes";
+                ctx.Response.Headers["Content-Range"] = $"bytes 0-{chunkSize - 1}/{payload.Length}";
+                ctx.Response.ContentLength64 = chunkSize;
+                await ctx.Response.OutputStream.WriteAsync(payload.AsMemory(0, chunkSize)).ConfigureAwait(false);
+                return;
+            }
+
+            if (range == $"bytes={chunkSize}-{(chunkSize * 2) - 1}")
+            {
+                Interlocked.Increment(ref chunk1Hits);
+                ctx.Response.StatusCode = (int)HttpStatusCode.PartialContent;
+                ctx.Response.Headers["Accept-Ranges"] = "bytes";
+                ctx.Response.Headers["Content-Range"] = $"bytes {chunkSize}-{(chunkSize * 2) - 1}/{payload.Length}";
+                ctx.Response.ContentLength64 = chunkSize;
+                // Send 4096 bytes immediately then stall mid-body past ChunkAttemptTimeout.
+                await ctx.Response.OutputStream.WriteAsync(payload.AsMemory(chunkSize, 4096)).ConfigureAwait(false);
+                await ctx.Response.OutputStream.FlushAsync().ConfigureAwait(false);
+                await Task.WhenAny(chunk1RetryArrived.Task, Task.Delay(2000)).ConfigureAwait(false);
+                return;
+            }
+
+            if (range == $"bytes={chunkSize + 4096}-{(chunkSize * 2) - 1}")
+            {
+                Interlocked.Increment(ref chunk1Hits);
+                chunk1RetryArrived.TrySetResult();
+                int len = chunkSize - 4096;
+                ctx.Response.StatusCode = (int)HttpStatusCode.PartialContent;
+                ctx.Response.Headers["Accept-Ranges"] = "bytes";
+                ctx.Response.Headers["Content-Range"] = $"bytes {chunkSize + 4096}-{(chunkSize * 2) - 1}/{payload.Length}";
+                ctx.Response.ContentLength64 = len;
+                await ctx.Response.OutputStream.WriteAsync(payload.AsMemory(chunkSize + 4096, len)).ConfigureAwait(false);
+                return;
+            }
+
+            ctx.Response.StatusCode = (int)HttpStatusCode.BadRequest;
+        });
+
+        using HttpClient http = CreateNoAutoDecompressHttpClient();
+        var store = new PgrPluginSettingsStore(_settingsDir);
+        using var gm = new PgrGameManager(CreateMockRegion(server.BaseUri.ToString()), store, http);
+        using var installer = new PgrGameInstaller(gm, http, _cacheDir)
+        {
+            ChunkAttemptTimeout = TimeSpan.FromMilliseconds(150),
+            ChunkRetryDelay = TimeSpan.FromMilliseconds(10)
+        };
+
+        string destPath = Path.Combine(_gameDir, "stalled_chunked.bin");
+        await installer.DownloadFileWithResumeAsync(
+            [server.BaseUri.ToString()],
+            "files/stalled_chunked.bin",
+            destPath,
+            payload.Length,
+            expectedFileMd5,
+            chunkInfos,
+            nint.Zero,
+            null,
+            CancellationToken.None);
+
+        Assert.Equal(2, chunk0Hits);
+        Assert.Equal(2, chunk1Hits);
+        Assert.Equal(payload, File.ReadAllBytes(destPath));
+        Assert.False(File.Exists(destPath + ".pgrdl"));
+    }
+
+    [Fact]
+    public async Task DownloadFileWithResume_ChunkedCorruptPartialThenRangeNotSupported200Ok_ResetsPartialAndSucceeds()
+    {
+        await using var server = new MockKuroServer();
+        const int chunkSize = 16 * 1024;
+        byte[] payload = CreateDeterministicBytes(chunkSize * 3, 113);
+        string expectedFileMd5 = Md5Hex(payload);
+
+        var chunkInfos = new KuroChunkInfo[]
+        {
+            new() { Start = 0, End = chunkSize - 1, Md5 = null },
+            new() { Start = chunkSize, End = (chunkSize * 2) - 1, Md5 = null },
+            new() { Start = chunkSize * 2, End = (chunkSize * 3) - 1, Md5 = null }
+        };
+
+        string destPath = Path.Combine(_gameDir, "corrupt_partial_200.bin");
+        string partPath = destPath + ".pgrdl";
+        byte[] corruptChunk0 = new byte[chunkSize];
+        Array.Fill(corruptChunk0, (byte)0xFF);
+        File.WriteAllBytes(partPath, corruptChunk0);
+
+        int requestNum = 0;
+        string? wholeFileRangeHeader = "uninitialized";
+        long partialLengthAtWholeFileRequest = -1;
+
+        server.MapHandler("/files/corrupt_partial_200.bin", async ctx =>
+        {
+            int num = Interlocked.Increment(ref requestNum);
+            if (num >= 2)
+            {
+                wholeFileRangeHeader = ctx.Request.Headers["Range"];
+                partialLengthAtWholeFileRequest = File.Exists(partPath) ? new FileInfo(partPath).Length : 0;
+            }
+
+            ctx.Response.StatusCode = (int)HttpStatusCode.OK;
+            ctx.Response.ContentLength64 = payload.Length;
+            await ctx.Response.OutputStream.WriteAsync(payload).ConfigureAwait(false);
+        });
+
+        using HttpClient http = CreateNoAutoDecompressHttpClient();
+        var store = new PgrPluginSettingsStore(_settingsDir);
+        using var gm = new PgrGameManager(CreateMockRegion(server.BaseUri.ToString()), store, http);
+        using var installer = new PgrGameInstaller(gm, http, _cacheDir)
+        {
+            ChunkAttemptTimeout = TimeSpan.FromMilliseconds(150),
+            ChunkRetryDelay = TimeSpan.FromMilliseconds(10)
+        };
+
+        long aggregateTracked = corruptChunk0.Length;
+        await installer.DownloadFileWithResumeAsync(
+            [server.BaseUri.ToString()],
+            "files/corrupt_partial_200.bin",
+            destPath,
+            payload.Length,
+            expectedFileMd5,
+            chunkInfos,
+            nint.Zero,
+            delta => Interlocked.Add(ref aggregateTracked, delta),
+            CancellationToken.None);
+
+        Assert.Equal(2, requestNum);
+        Assert.Null(wholeFileRangeHeader);
+        Assert.Equal(0, partialLengthAtWholeFileRequest);
+        byte[] actual = File.ReadAllBytes(destPath);
+        Assert.Equal(payload, actual);
+        Assert.Equal(expectedFileMd5, Md5Hex(actual));
+        Assert.Equal(payload.Length, aggregateTracked);
+        Assert.False(File.Exists(partPath));
+    }
+
+    [Fact]
+    public async Task DownloadFileWithResume_Chunked404_FailsOverImmediatelyWithoutRetrying()
+    {
+        await using var serverBadCdn = new MockKuroServer();
+        await using var serverGoodCdn = new MockKuroServer();
+
+        const int chunkSize = 16 * 1024;
+        byte[] payload = CreateDeterministicBytes(chunkSize * 3, 127);
+        string expectedFileMd5 = Md5Hex(payload);
+
+        var chunkInfos = new KuroChunkInfo[]
+        {
+            new() { Start = 0, End = chunkSize - 1, Md5 = Md5Hex(payload[..chunkSize]) },
+            new() { Start = chunkSize, End = (chunkSize * 2) - 1, Md5 = Md5Hex(payload[chunkSize..(chunkSize * 2)]) },
+            new() { Start = chunkSize * 2, End = (chunkSize * 3) - 1, Md5 = Md5Hex(payload[(chunkSize * 2)..]) }
+        };
+
+        serverBadCdn.MapStatus("/files/chunked404.bin", (int)HttpStatusCode.NotFound);
+        serverGoodCdn.MapBytes("/files/chunked404.bin", payload);
+
+        using HttpClient http = CreateNoAutoDecompressHttpClient();
+        var store = new PgrPluginSettingsStore(_settingsDir);
+        using var gm = new PgrGameManager(CreateMockRegion(serverGoodCdn.BaseUri.ToString()), store, http);
+        using var installer = new PgrGameInstaller(gm, http, _cacheDir)
+        {
+            ChunkAttemptTimeout = TimeSpan.FromMilliseconds(150),
+            ChunkRetryDelay = TimeSpan.FromMilliseconds(10)
+        };
+
+        string destPath = Path.Combine(_gameDir, "chunked404.bin");
+        await installer.DownloadFileWithResumeAsync(
+            [serverBadCdn.BaseUri.ToString(), serverGoodCdn.BaseUri.ToString()],
+            "files/chunked404.bin",
+            destPath,
+            payload.Length,
+            expectedFileMd5,
+            chunkInfos,
+            nint.Zero,
+            null,
+            CancellationToken.None);
+
+        Assert.Equal(1, serverBadCdn.GetRequestCount("/files/chunked404.bin"));
+        Assert.Equal(3, serverGoodCdn.GetRequestCount("/files/chunked404.bin"));
+        Assert.Equal(payload, File.ReadAllBytes(destPath));
         Assert.False(File.Exists(destPath + ".pgrdl"));
     }
 

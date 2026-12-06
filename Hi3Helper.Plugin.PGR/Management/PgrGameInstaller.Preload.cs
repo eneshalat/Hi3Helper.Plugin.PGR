@@ -1,6 +1,9 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
+using System.Net.Http;
+using System.Runtime.ExceptionServices;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
@@ -23,14 +26,14 @@ internal partial class PgrGameInstaller
         EnsureActive();
 
         string installDir = EnsureAndGetGamePath();
-        progressStateDelegate?.Invoke(InstallProgressState.Preparing);
+        ReportProgressState(progressStateDelegate, InstallProgressState.Preparing);
 
         await InitAsync(token).ConfigureAwait(false);
 
         KuroChannelConfig? preloadChannel = _gameManager.CachedIndex?.Predownload;
         if (preloadChannel is null)
         {
-            progressStateDelegate?.Invoke(InstallProgressState.Completed);
+            ReportProgressState(progressStateDelegate, InstallProgressState.Completed);
             return;
         }
 
@@ -42,87 +45,136 @@ internal partial class PgrGameInstaller
         long downloadedBytes = 0;
         int downloadedCount = 0;
 
-        progressStateDelegate?.Invoke(InstallProgressState.Verify);
+        ReportProgressState(progressStateDelegate, InstallProgressState.Verify);
 
-        var itemsToDownload = new List<PreloadStageItem>();
-        var stagedEntries = new List<string>(plan.Items.Count);
-
-        foreach (PreloadStageItem item in plan.Items)
+        var itemsToDownload = new ConcurrentBag<PreloadStageItem>();
+        var stagedEntriesBag = new ConcurrentBag<string>();
+        var parallelOptions = new ParallelOptions
         {
-            token.ThrowIfCancellationRequested();
-            stagedEntries.Add(item.RelativeKey);
+            MaxDegreeOfParallelism = Math.Max(1, Environment.ProcessorCount),
+            CancellationToken = token
+        };
+
+        await Parallel.ForEachAsync(plan.Items, parallelOptions, async (item, ct) =>
+        {
+            stagedEntriesBag.Add(item.RelativeKey);
 
             string? validStaged = await TryGetValidPreloadedFileAsync(
                 plan.StagingDir,
                 item.RelativeKey,
                 item.ExpectedSize,
                 item.ExpectedMd5,
-                token).ConfigureAwait(false);
+                ct).ConfigureAwait(false);
 
             if (validStaged is not null)
             {
-                downloadedBytes += item.ExpectedSize;
-                downloadedCount++;
-                ReportProgress(progressDelegate, downloadedBytes, totalBytes, downloadedCount, totalCount, 1, 2);
-                continue;
+                long updatedBytes = Interlocked.Add(ref downloadedBytes, item.ExpectedSize);
+                int updatedCount = Interlocked.Increment(ref downloadedCount);
+                ReportProgress(progressDelegate, updatedBytes, totalBytes, updatedCount, totalCount, 1, 2);
+                return;
             }
 
-            downloadedBytes += GetValidPartialDownloadLength(item.StagedFullPath, item.ExpectedSize);
-            itemsToDownload.Add(item);
-        }
+            long partialBytes = GetValidPartialDownloadLength(item.StagedFullPath, item.ExpectedSize);
+            if (partialBytes > 0)
+            {
+                Interlocked.Add(ref downloadedBytes, partialBytes);
+            }
 
-        if (itemsToDownload.Count > 0)
+            itemsToDownload.Add(item);
+        }).ConfigureAwait(false);
+
+        List<string> stagedEntries = [.. stagedEntriesBag];
+
+        if (!itemsToDownload.IsEmpty)
         {
-            progressStateDelegate?.Invoke(InstallProgressState.Download);
+            ReportProgressState(progressStateDelegate, InstallProgressState.Download);
 
             nint throttleContext = SpeedLimiterService.CreateServiceContext();
             try
             {
-                foreach (PreloadStageItem item in itemsToDownload)
+                async Task DownloadPreloadOneAsync(
+                    PreloadStageItem item,
+                    ConcurrentBag<(PreloadStageItem Item, Exception Error)> failures,
+                    CancellationToken ct)
                 {
-                    token.ThrowIfCancellationRequested();
-
-                    if (item.HasKnownSize)
+                    try
                     {
-                        await DownloadFileWithResumeAsync(
-                            plan.CdnRoots,
-                            item.RelativeUrl,
-                            item.StagedFullPath,
-                            item.ExpectedSize,
-                            item.ExpectedMd5,
-                            item.ChunkInfos,
-                            throttleContext,
-                            delta =>
-                            {
-                                long updated = Math.Clamp(Interlocked.Add(ref downloadedBytes, delta), 0L, Math.Max(totalBytes, 1L));
-                                ReportProgress(progressDelegate, updated, totalBytes, downloadedCount, totalCount, 2, 2);
-                            },
-                            token).ConfigureAwait(false);
+                        if (item.HasKnownSize)
+                        {
+                            await DownloadFileWithResumeAsync(
+                                plan.CdnRoots,
+                                item.RelativeUrl,
+                                item.StagedFullPath,
+                                item.ExpectedSize,
+                                item.ExpectedMd5,
+                                item.ChunkInfos,
+                                throttleContext,
+                                delta =>
+                                {
+                                    long updated = Math.Clamp(Interlocked.Add(ref downloadedBytes, delta), 0L, Math.Max(totalBytes, 1L));
+                                    ReportProgress(progressDelegate, updated, totalBytes, Volatile.Read(ref downloadedCount), totalCount, 2, 2);
+                                },
+                                ct).ConfigureAwait(false);
+                        }
+                        else
+                        {
+                            await DownloadUnlistedFileAsync(
+                                plan.CdnRoots,
+                                item.RelativeUrl,
+                                item.StagedFullPath,
+                                throttleContext,
+                                delta =>
+                                {
+                                    long updated = Math.Clamp(Interlocked.Add(ref downloadedBytes, delta), 0L, Math.Max(totalBytes, 1L));
+                                    ReportProgress(progressDelegate, updated, totalBytes, Volatile.Read(ref downloadedCount), totalCount, 2, 2);
+                                },
+                                ct).ConfigureAwait(false);
+                        }
+
+                        int updatedCount = Interlocked.Increment(ref downloadedCount);
+                        ReportProgress(
+                            progressDelegate,
+                            Math.Clamp(Volatile.Read(ref downloadedBytes), 0L, Math.Max(totalBytes, 1L)),
+                            totalBytes,
+                            updatedCount,
+                            totalCount,
+                            2,
+                            2);
                     }
-                    else
+                    catch (OperationCanceledException) when (token.IsCancellationRequested)
                     {
-                        await DownloadUnlistedFileAsync(
-                            plan.CdnRoots,
-                            item.RelativeUrl,
-                            item.StagedFullPath,
-                            throttleContext,
-                            delta =>
-                            {
-                                long updated = Math.Clamp(Interlocked.Add(ref downloadedBytes, delta), 0L, Math.Max(totalBytes, 1L));
-                                ReportProgress(progressDelegate, updated, totalBytes, downloadedCount, totalCount, 2, 2);
-                            },
-                            token).ConfigureAwait(false);
+                        throw;
+                    }
+                    catch (Exception ex) when (ex is HttpRequestException or IOException or InvalidDataException or UnauthorizedAccessException or OperationCanceledException)
+                    {
+                        failures.Add((item, ex));
+                    }
+                }
+
+                var firstFailures = new ConcurrentBag<(PreloadStageItem Item, Exception Error)>();
+                await Parallel.ForEachAsync(
+                    itemsToDownload,
+                    parallelOptions,
+                    (item, ct) => new ValueTask(DownloadPreloadOneAsync(item, firstFailures, ct))).ConfigureAwait(false);
+
+                if (!firstFailures.IsEmpty)
+                {
+                    var retryTargets = new List<PreloadStageItem>(firstFailures.Count);
+                    foreach ((PreloadStageItem failedItem, _) in firstFailures)
+                    {
+                        retryTargets.Add(failedItem);
                     }
 
-                    downloadedCount++;
-                    ReportProgress(
-                        progressDelegate,
-                        Math.Clamp(Volatile.Read(ref downloadedBytes), 0L, Math.Max(totalBytes, 1L)),
-                        totalBytes,
-                        downloadedCount,
-                        totalCount,
-                        2,
-                        2);
+                    var retryFailures = new ConcurrentBag<(PreloadStageItem Item, Exception Error)>();
+                    await Parallel.ForEachAsync(
+                        retryTargets,
+                        parallelOptions,
+                        (item, ct) => new ValueTask(DownloadPreloadOneAsync(item, retryFailures, ct))).ConfigureAwait(false);
+
+                    foreach ((_, Exception finalError) in retryFailures)
+                    {
+                        ExceptionDispatchInfo.Capture(finalError).Throw();
+                    }
                 }
             }
             finally
@@ -142,7 +194,7 @@ internal partial class PgrGameInstaller
             });
 
         ReportProgress(progressDelegate, totalBytes, totalBytes, totalCount, totalCount, 2, 2);
-        progressStateDelegate?.Invoke(InstallProgressState.Completed);
+        ReportProgressState(progressStateDelegate, InstallProgressState.Completed);
     }
 
     private async Task<long> GetPreloadSizeAsync(CancellationToken token)
@@ -298,23 +350,27 @@ internal partial class PgrGameInstaller
         (IReadOnlyList<string> resourceCdns, string basePath, List<ValidatedResourceItem> resourceItems) =
             await LoadAndValidateChannelResourcesAsync(installDir, preload: true, token).ConfigureAwait(false);
 
-        foreach (ValidatedResourceItem item in resourceItems)
-        {
-            token.ThrowIfCancellationRequested();
-
-            long expectedSize = (long)Math.Min(item.Entry.Size, (ulong)long.MaxValue);
-            if (!string.IsNullOrWhiteSpace(installDir) &&
-                await IsExistingFileValidAsync(item.RelativeKey, item.FullPath, expectedSize, item.Entry.Md5, token).ConfigureAwait(false))
+        var parallelStageBag = new ConcurrentBag<PreloadStageItem>();
+        await Parallel.ForEachAsync(
+            resourceItems,
+            new ParallelOptions { MaxDegreeOfParallelism = Math.Max(1, Environment.ProcessorCount), CancellationToken = token },
+            async (item, ct) =>
             {
-                continue;
-            }
+                long expectedSize = (long)Math.Min(item.Entry.Size, (ulong)long.MaxValue);
+                if (!string.IsNullOrWhiteSpace(installDir) &&
+                    await IsExistingFileValidAsync(item.RelativeKey, item.FullPath, expectedSize, item.Entry.Md5, ct).ConfigureAwait(false))
+                {
+                    return;
+                }
 
-            string stagedPath = !string.IsNullOrWhiteSpace(installDir)
-                ? SafePathValidator.ResolveSafePath(stagingDir, item.RelativeKey)
-                : item.RelativeKey;
-            string relativeUrl = ResolveEntryRelativeUrl(basePath, item.RelativeKey, item.Entry.FromFolder);
-            items.Add(new PreloadStageItem(item.RelativeKey, relativeUrl, stagedPath, expectedSize, item.Entry.Md5, item.Entry.ChunkInfos, HasKnownSize: true));
-        }
+                string stagedPath = !string.IsNullOrWhiteSpace(installDir)
+                    ? SafePathValidator.ResolveSafePath(stagingDir, item.RelativeKey)
+                    : item.RelativeKey;
+                string relativeUrl = ResolveEntryRelativeUrl(basePath, item.RelativeKey, item.Entry.FromFolder);
+                parallelStageBag.Add(new PreloadStageItem(item.RelativeKey, relativeUrl, stagedPath, expectedSize, item.Entry.Md5, item.Entry.ChunkInfos, HasKnownSize: true));
+            }).ConfigureAwait(false);
+
+        items.AddRange(parallelStageBag);
 
         return new PreloadStagePlan(targetVersion, sourceVersion, stagingDir, null, resourceCdns, items);
     }

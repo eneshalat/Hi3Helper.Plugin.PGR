@@ -16,6 +16,7 @@ using Hi3Helper.Plugin.Core.Management;
 using Hi3Helper.Plugin.Core.Management.PresetConfig;
 using Hi3Helper.Plugin.Core.Update;
 using Hi3Helper.Plugin.PGR.Management;
+using Hi3Helper.Plugin.PGR.Management.Api;
 using Hi3Helper.Plugin.PGR.Management.PresetConfig;
 using Hi3Helper.Plugin.PGR.Management.Settings;
 using Hi3Helper.Plugin.PGR.Tests.Infrastructure;
@@ -613,6 +614,276 @@ public sealed partial class InstallerDownloadAndThrottleTests : IDisposable
         long dl3 = await installer.GetGameDownloadedSizeInternalAsync(GameInstallerKind.Install, CancellationToken.None);
         Assert.Equal(exeBytes.Length, dl3);
         Assert.Equal(2, server.GetRequestCount("/cdn/resource.json"));
+    }
+
+    [Fact]
+    public async Task DownloadFileWithResume_ChunkInfos_RefetchesOnlyCorruptedChunkAndPreservesIntactChunks()
+    {
+        await using var server = new MockKuroServer();
+        const int chunkSize = 16 * 1024;
+        byte[] payload = CreateDeterministicBytes(chunkSize * 3, 71);
+        string expectedFileMd5 = Md5Hex(payload);
+
+        var chunkInfos = new KuroChunkInfo[]
+        {
+            new() { Start = 0, End = chunkSize - 1, Md5 = Md5Hex(payload[..chunkSize]) },
+            new() { Start = chunkSize, End = (chunkSize * 2) - 1, Md5 = Md5Hex(payload[chunkSize..(chunkSize * 2)]) },
+            new() { Start = chunkSize * 2, End = (chunkSize * 3) - 1, Md5 = Md5Hex(payload[(chunkSize * 2)..]) }
+        };
+
+        var requestedRanges = new ConcurrentQueue<string>();
+        server.MapHandler("/files/chunked.bin", async ctx =>
+        {
+            string rangeHeader = ctx.Request.Headers["Range"] ?? string.Empty;
+            requestedRanges.Enqueue(rangeHeader);
+
+            Assert.Equal($"bytes=0-{chunkSize - 1}", rangeHeader);
+
+            ctx.Response.StatusCode = (int)HttpStatusCode.PartialContent;
+            ctx.Response.Headers["Accept-Ranges"] = "bytes";
+            ctx.Response.Headers["Content-Range"] = $"bytes 0-{chunkSize - 1}/{payload.Length}";
+            ctx.Response.ContentLength64 = chunkSize;
+            await ctx.Response.OutputStream.WriteAsync(payload.AsMemory(0, chunkSize)).ConfigureAwait(false);
+        });
+
+        string destPath = Path.Combine(_gameDir, "chunked.bin");
+        byte[] seeded = (byte[])payload.Clone();
+        // Corrupt only chunk 0 while keeping chunks 1 and 2 intact on disk.
+        Array.Fill(seeded, (byte)0xFF, 0, chunkSize);
+        File.WriteAllBytes(destPath + ".pgrdl", seeded);
+
+        using HttpClient http = CreateNoAutoDecompressHttpClient();
+        var store = new PgrPluginSettingsStore(_settingsDir);
+        using var gm = new PgrGameManager(CreateMockRegion(server.BaseUri.ToString()), store, http);
+        using var installer = new PgrGameInstaller(gm, http, _cacheDir);
+
+        long aggregateTracked = payload.Length; // Simulates pre-seeded .pgrdl length before download
+        await installer.DownloadFileWithResumeAsync(
+            [server.BaseUri.ToString()],
+            "files/chunked.bin",
+            destPath,
+            payload.Length,
+            expectedFileMd5,
+            chunkInfos,
+            nint.Zero,
+            delta => Interlocked.Add(ref aggregateTracked, delta),
+            CancellationToken.None);
+
+        Assert.Single(requestedRanges);
+        Assert.Equal(payload, File.ReadAllBytes(destPath));
+        Assert.Equal(payload.Length, aggregateTracked);
+        Assert.False(File.Exists(destPath + ".pgrdl"));
+    }
+
+    [Fact]
+    public async Task DownloadFileWithResume_InvalidContentRangeAndUriReEncodeFallback_RecoverCleanly()
+    {
+        byte[] payload = CreateDeterministicBytes(20 * 1024, 91);
+        string expectedMd5 = Md5Hex(payload);
+
+        int rawPlusHits = 0;
+        int escapedPlusHits = 0;
+        using var handler = new DelegatingMockHandler(request =>
+        {
+            string escapedUri = request.RequestUri!.AbsoluteUri;
+            if (escapedUri.StartsWith("https://bad-range.example.invalid/", StringComparison.Ordinal))
+            {
+                var badResp = new HttpResponseMessage(HttpStatusCode.PartialContent)
+                {
+                    Content = new ByteArrayContent(payload[4096..])
+                };
+                badResp.Content.Headers.TryAddWithoutValidation("Content-Range", $"bytes 4096-{payload.Length - 1}/{payload.Length + 999}");
+                return Task.FromResult(badResp);
+            }
+
+            if (escapedUri.Contains("part%201+name.bin", StringComparison.Ordinal))
+            {
+                Interlocked.Increment(ref rawPlusHits);
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+            }
+
+            if (escapedUri.Contains("part%201%2Bname.bin", StringComparison.Ordinal))
+            {
+                Interlocked.Increment(ref escapedPlusHits);
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new ByteArrayContent(payload)
+                });
+            }
+
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+        });
+
+        using var http = new HttpClient(handler);
+        var store = new PgrPluginSettingsStore(_settingsDir);
+        using var gm = new PgrGameManager(CreateMockRegion("https://bad-range.example.invalid/"), store, http);
+        using var installer = new PgrGameInstaller(gm, http, _cacheDir);
+
+        string destPath = Path.Combine(_gameDir, "part 1+name.bin");
+        File.WriteAllBytes(destPath + ".pgrdl", payload[..4096]);
+
+        await installer.DownloadFileWithResumeAsync(
+            ["https://bad-range.example.invalid/", "https://cdn-special.example.invalid/"],
+            "files/part 1+name.bin",
+            destPath,
+            payload.Length,
+            expectedMd5,
+            null,
+            nint.Zero,
+            null,
+            CancellationToken.None);
+
+        Assert.Equal(1, rawPlusHits);
+        Assert.Equal(1, escapedPlusHits);
+        Assert.Equal(payload, File.ReadAllBytes(destPath));
+    }
+
+    [Fact]
+    public async Task StartInstall_ParallelDownloadsAndRetryPassOnTransientFailure_Succeed()
+    {
+        byte[] fileA = CreateDeterministicBytes(16 * 1024, 1);
+        byte[] fileB = CreateDeterministicBytes(16 * 1024, 2);
+        byte[] fileC = CreateDeterministicBytes(16 * 1024, 3);
+        byte[] fileD = CreateDeterministicBytes(16 * 1024, 4);
+
+        const string indexUrl = "https://cdn.example.invalid/launcher/game/G143/50015_TestToken123/index.json";
+        string indexJson = """
+            {
+              "default": {
+                "cdnList": [
+                  { "url": "https://cdn.example.invalid/", "P": 1000, "K1": 1, "K2": 1 }
+                ],
+                "version": "4.9.0",
+                "resources": "launcher/game/G143/4.9.1/resource.json",
+                "resourcesBasePath": "launcher/game/G143/4.9.1/resources/",
+                "config": { "version": "4.9.0" }
+              }
+            }
+            """;
+
+        string resourceJson = $$"""
+            {
+              "resource": [
+                { "dest": "PGR.exe", "md5": "{{Md5Hex(fileA)}}", "size": {{fileA.Length}} },
+                { "dest": "PGR_Data/b.bin", "md5": "{{Md5Hex(fileB)}}", "size": {{fileB.Length}} },
+                { "dest": "PGR_Data/c.bin", "md5": "{{Md5Hex(fileC)}}", "size": {{fileC.Length}} },
+                { "dest": "PGR_Data/d.bin", "md5": "{{Md5Hex(fileD)}}", "size": {{fileD.Length}} }
+              ]
+            }
+            """;
+
+        int fileCHits = 0;
+        int activeFileRequests = 0;
+        int maxObservedConcurrency = 0;
+        var twoConcurrentReached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        using var handler = new DelegatingMockHandler(async request =>
+        {
+            string url = request.RequestUri!.AbsoluteUri;
+            if (url == indexUrl)
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(indexJson, Encoding.UTF8, "application/json")
+                };
+            }
+
+            if (url.EndsWith("/resource.json", StringComparison.Ordinal))
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(resourceJson, Encoding.UTF8, "application/json")
+                };
+            }
+
+            int current = Interlocked.Increment(ref activeFileRequests);
+            try
+            {
+                int prevMax;
+                do
+                {
+                    prevMax = Volatile.Read(ref maxObservedConcurrency);
+                    if (current <= prevMax)
+                    {
+                        break;
+                    }
+                }
+                while (Interlocked.CompareExchange(ref maxObservedConcurrency, current, prevMax) != prevMax);
+
+                if (Environment.ProcessorCount > 1 && !url.EndsWith("/c.bin", StringComparison.Ordinal))
+                {
+                    if (current >= 2)
+                    {
+                        twoConcurrentReached.TrySetResult();
+                    }
+                    else
+                    {
+                        await Task.WhenAny(twoConcurrentReached.Task, Task.Delay(500)).ConfigureAwait(false);
+                    }
+                }
+
+                if (url.EndsWith("/PGR.exe", StringComparison.Ordinal))
+                {
+                    return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(fileA) };
+                }
+
+                if (url.EndsWith("/b.bin", StringComparison.Ordinal))
+                {
+                    return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(fileB) };
+                }
+
+                if (url.EndsWith("/c.bin", StringComparison.Ordinal))
+                {
+                    if (Interlocked.Increment(ref fileCHits) == 1)
+                    {
+                        return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
+                    }
+
+                    return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(fileC) };
+                }
+
+                if (url.EndsWith("/d.bin", StringComparison.Ordinal))
+                {
+                    return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(fileD) };
+                }
+
+                return new HttpResponseMessage(HttpStatusCode.NotFound);
+            }
+            finally
+            {
+                Interlocked.Decrement(ref activeFileRequests);
+            }
+        });
+
+        using var http = new HttpClient(handler);
+        var store = new PgrPluginSettingsStore(_settingsDir);
+        using var gm = new PgrGameManager(CreateMockRegion("https://cdn.example.invalid/"), store, http);
+        gm.SetGamePath(_gameDir);
+        using var installer = new PgrGameInstaller(gm, http, _cacheDir);
+
+        var progressSnapshots = new List<InstallProgress>();
+        await installer.StartInstallInternalAsync(
+            (in InstallProgress p) => progressSnapshots.Add(p),
+            null,
+            CancellationToken.None);
+
+        if (Environment.ProcessorCount > 1)
+        {
+            Assert.True(maxObservedConcurrency >= 2, $"Expected parallel downloads (>=2), observed {maxObservedConcurrency}.");
+        }
+
+        Assert.Equal(2, fileCHits);
+        Assert.Equal(fileA, File.ReadAllBytes(Path.Combine(_gameDir, "PGR.exe")));
+        Assert.Equal(fileB, File.ReadAllBytes(Path.Combine(_gameDir, "PGR_Data", "b.bin")));
+        Assert.Equal(fileC, File.ReadAllBytes(Path.Combine(_gameDir, "PGR_Data", "c.bin")));
+        Assert.Equal(fileD, File.ReadAllBytes(Path.Combine(_gameDir, "PGR_Data", "d.bin")));
+
+        InstallProgress final = progressSnapshots[^1];
+        long expectedTotal = fileA.Length + fileB.Length + fileC.Length + fileD.Length;
+        Assert.Equal(expectedTotal, final.TotalBytesToDownload);
+        Assert.Equal(expectedTotal, final.DownloadedBytes);
+        Assert.Equal(4, final.DownloadedCount);
+        Assert.Equal(4, final.TotalCountToDownload);
     }
 
     private sealed class DelegatingMockHandler(Func<HttpRequestMessage, Task<HttpResponseMessage>> responder) : HttpMessageHandler

@@ -890,80 +890,104 @@ internal partial class PgrGameInstaller
         foreach (string cdnRoot in cdnRoots)
         {
             token.ThrowIfCancellationRequested();
-            Uri targetUri = KuroApiClient.BuildCdnUri(cdnRoot, relativeUrl);
-            long bytesReportedThisAttempt = 0;
+            Uri primaryUri = KuroApiClient.BuildCdnUri(cdnRoot, relativeUrl);
+            Uri[] candidateUris = KuroApiClient.TryCreateReEncodedUri(primaryUri, out Uri reEncodedUri)
+                ? [primaryUri, reEncodedUri]
+                : [primaryUri];
 
-            try
+            foreach (Uri targetUri in candidateUris)
             {
-                await using (var targetStream = new FileStream(tempPartPath, FileMode.Create, FileAccess.Write, FileShare.None, 4096, useAsync: true))
+                token.ThrowIfCancellationRequested();
+                long bytesReportedThisAttempt = 0;
+                long? expectedContentLength = null;
+
+                try
                 {
-                    var options = new RetryableCopyToStreamTaskOptions
+                    await using (var targetStream = new FileStream(
+                        tempPartPath,
+                        FileMode.Create,
+                        FileAccess.Write,
+                        FileShare.None,
+                        DownloadBufferSize,
+                        useAsync: true))
                     {
-                        MaxBufferSize = DownloadBufferSize,
-                        MaxRetryCount = 5,
-                        MaxTimeoutSeconds = 10,
-                        RetryDelaySeconds = 1,
-                        IsDisposeTargetStream = false,
-                        SpeedLimiterServiceContext = throttleContext
-                    };
-
-                    using RetryableCopyToStreamTask copyTask = RetryableCopyToStreamTask.CreateTask(
-                        async (_, attemptToken) =>
+                        var options = new RetryableCopyToStreamTaskOptions
                         {
-                            if (bytesReportedThisAttempt > 0)
+                            MaxBufferSize = DownloadBufferSize,
+                            MaxRetryCount = 5,
+                            MaxTimeoutSeconds = 10,
+                            RetryDelaySeconds = 1,
+                            IsDisposeTargetStream = false,
+                            SpeedLimiterServiceContext = throttleContext
+                        };
+
+                        using RetryableCopyToStreamTask copyTask = RetryableCopyToStreamTask.CreateTask(
+                            async (_, attemptToken) =>
                             {
-                                onBytesDelta?.Invoke(-bytesReportedThisAttempt);
-                                bytesReportedThisAttempt = 0;
-                            }
+                                if (bytesReportedThisAttempt > 0)
+                                {
+                                    onBytesDelta?.Invoke(-bytesReportedThisAttempt);
+                                    bytesReportedThisAttempt = 0;
+                                }
 
-                            targetStream.SetLength(0);
-                            targetStream.Position = 0;
-                            HttpResponseMessage response = await client
-                                .GetAsync(targetUri, HttpCompletionOption.ResponseHeadersRead, attemptToken)
-                                .ConfigureAwait(false);
-                            if (!response.IsSuccessStatusCode)
+                                targetStream.SetLength(0);
+                                targetStream.Position = 0;
+                                HttpResponseMessage response = await client
+                                    .GetAsync(targetUri, HttpCompletionOption.ResponseHeadersRead, attemptToken)
+                                    .ConfigureAwait(false);
+                                if (!response.IsSuccessStatusCode)
+                                {
+                                    System.Net.HttpStatusCode statusCode = response.StatusCode;
+                                    string bodyPreview = await ReadBoundedErrorPreviewAsync(response, attemptToken).ConfigureAwait(false);
+                                    response.Dispose();
+                                    TryLogWarning("Download GET failed HTTP {0} for '{1}'. Body preview: {2}", (int)statusCode, targetUri, bodyPreview);
+                                    throw new HttpRequestException(
+                                        $"Download failed with HTTP {(int)statusCode} for '{targetUri}'.",
+                                        null,
+                                        statusCode);
+                                }
+
+                                expectedContentLength = response.Content.Headers.ContentLength;
+                                Stream contentStream = await response.Content.ReadAsStreamAsync(attemptToken).ConfigureAwait(false);
+                                return new ResponseOwnedStream(response, contentStream);
+                            },
+                            targetStream,
+                            options);
+
+                        await copyTask.StartTaskAsync(
+                            read =>
                             {
-                                System.Net.HttpStatusCode statusCode = response.StatusCode;
-                                response.Dispose();
-                                throw new HttpRequestException(
-                                    $"Download failed with HTTP {(int)statusCode} for '{targetUri}'.",
-                                    null,
-                                    statusCode);
-                            }
+                                bytesReportedThisAttempt += read;
+                                onBytesDelta?.Invoke(read);
+                            },
+                            token).ConfigureAwait(false);
 
-                            Stream contentStream = await response.Content.ReadAsStreamAsync(attemptToken).ConfigureAwait(false);
-                            return new ResponseOwnedStream(response, contentStream);
-                        },
-                        targetStream,
-                        options);
+                        await targetStream.FlushAsync(token).ConfigureAwait(false);
 
-                    await copyTask.StartTaskAsync(
-                        read =>
+                        if (expectedContentLength.HasValue && targetStream.Length != expectedContentLength.Value)
                         {
-                            bytesReportedThisAttempt += read;
-                            onBytesDelta?.Invoke(read);
-                        },
-                        token).ConfigureAwait(false);
+                            throw new InvalidDataException(
+                                $"Incomplete download response from '{targetUri}': expected {expectedContentLength.Value} bytes, got {targetStream.Length}.");
+                        }
+                    }
 
-                    await targetStream.FlushAsync(token).ConfigureAwait(false);
+                    File.Move(tempPartPath, destinationPath, overwrite: true);
+                    return;
                 }
-
-                File.Move(tempPartPath, destinationPath, overwrite: true);
-                return;
-            }
-            catch (OperationCanceledException) when (token.IsCancellationRequested)
-            {
-                throw;
-            }
-            catch (Exception ex) when (ex is HttpRequestException or IOException or OperationCanceledException)
-            {
-                if (bytesReportedThisAttempt > 0)
+                catch (OperationCanceledException) when (token.IsCancellationRequested)
                 {
-                    onBytesDelta?.Invoke(-bytesReportedThisAttempt);
+                    throw;
                 }
+                catch (Exception ex) when (ex is HttpRequestException or IOException or OperationCanceledException or InvalidDataException)
+                {
+                    if (bytesReportedThisAttempt > 0)
+                    {
+                        onBytesDelta?.Invoke(-bytesReportedThisAttempt);
+                    }
 
-                lastException = ex;
-                DeleteFileIfExists(tempPartPath);
+                    lastException = ex;
+                    DeleteFileIfExists(tempPartPath);
+                }
             }
         }
 

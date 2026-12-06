@@ -420,6 +420,37 @@ internal sealed class KuroApiClient
         return resultUri;
     }
 
+    internal static bool TryCreateReEncodedUri(Uri originalUri, out Uri reEncodedUri)
+    {
+        ArgumentNullException.ThrowIfNull(originalUri);
+
+        string authority = originalUri.GetLeftPart(UriPartial.Authority);
+        string decodedPath = Uri.UnescapeDataString(originalUri.AbsolutePath);
+        string[] segments = decodedPath.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        for (int i = 0; i < segments.Length; i++)
+        {
+            segments[i] = Uri.EscapeDataString(segments[i]);
+        }
+
+        string encodedPath = string.Join("/", segments);
+        string rebuilt = encodedPath.Length > 0
+            ? $"{authority}/{encodedPath}{originalUri.Query}"
+            : $"{authority}/{originalUri.Query}";
+
+        if (!string.Equals(rebuilt, originalUri.AbsoluteUri, StringComparison.Ordinal) &&
+            Uri.TryCreate(rebuilt, UriKind.Absolute, out Uri? candidate) &&
+            string.Equals(candidate.Scheme, originalUri.Scheme, StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(candidate.Host, originalUri.Host, StringComparison.OrdinalIgnoreCase) &&
+            candidate.Port == originalUri.Port)
+        {
+            reEncodedUri = candidate;
+            return true;
+        }
+
+        reEncodedUri = originalUri;
+        return false;
+    }
+
     private async Task<T?> FetchOptionalDiscoveryJsonAsync<T>(
         Func<string, string, string> relativePathFactory,
         JsonTypeInfo<T> typeInfo,

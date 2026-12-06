@@ -1,7 +1,9 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Net.Http;
+using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices.Marshalling;
 using System.Text.Json;
 using System.Threading;
@@ -44,6 +46,7 @@ internal partial class PgrGameInstaller : GameInstallerBase, IDisposable
     private readonly PgrFileHashCache _hashCache;
     private readonly Lock _lifecycleLock = new();
     private readonly Lock _resourceCacheLock = new();
+    private readonly Lock _progressCallbackLock = new();
     private readonly HttpClient? _downloadHttpClientOverride;
     private HttpClient? _ownedDownloadHttpClient;
     private CachedChannelResourceManifest? _cachedChannelResources;
@@ -254,7 +257,7 @@ internal partial class PgrGameInstaller : GameInstallerBase, IDisposable
         EnsureActive();
 
         string installDir = EnsureAndGetGamePath();
-        progressStateDelegate?.Invoke(InstallProgressState.Preparing);
+        ReportProgressState(progressStateDelegate, InstallProgressState.Preparing);
 
         await InitAsync(token).ConfigureAwait(false);
 
@@ -295,23 +298,27 @@ internal partial class PgrGameInstaller : GameInstallerBase, IDisposable
         long downloadedBytes = 0;
         int downloadedCount = 0;
 
-        progressStateDelegate?.Invoke(InstallProgressState.Verify);
+        ReportProgressState(progressStateDelegate, InstallProgressState.Verify);
 
-        var itemsToDownload = new List<ValidatedResourceItem>();
-        var manifestKeys = new HashSet<string>(items.Count, StringComparer.OrdinalIgnoreCase);
-
-        foreach (ValidatedResourceItem item in items)
+        var itemsToDownload = new ConcurrentBag<ValidatedResourceItem>();
+        var manifestKeys = new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
+        var parallelOptions = new ParallelOptions
         {
-            token.ThrowIfCancellationRequested();
-            manifestKeys.Add(item.RelativeKey);
+            MaxDegreeOfParallelism = Math.Max(1, Environment.ProcessorCount),
+            CancellationToken = token
+        };
+
+        await Parallel.ForEachAsync(items, parallelOptions, async (item, ct) =>
+        {
+            manifestKeys.TryAdd(item.RelativeKey, 0);
 
             long expectedSize = (long)Math.Min(item.Entry.Size, (ulong)long.MaxValue);
-            if (await IsExistingFileValidAsync(item.RelativeKey, item.FullPath, expectedSize, item.Entry.Md5, token).ConfigureAwait(false))
+            if (await IsExistingFileValidAsync(item.RelativeKey, item.FullPath, expectedSize, item.Entry.Md5, ct).ConfigureAwait(false))
             {
-                downloadedBytes += expectedSize;
-                downloadedCount++;
-                ReportProgress(progressDelegate, downloadedBytes, totalBytes, downloadedCount, totalCount, 1, 2);
-                continue;
+                long updatedBytes = Interlocked.Add(ref downloadedBytes, expectedSize);
+                int updatedCount = Interlocked.Increment(ref downloadedCount);
+                ReportProgress(progressDelegate, updatedBytes, totalBytes, updatedCount, totalCount, 1, 2);
+                return;
             }
 
             string? preloadedPath = await TryGetValidPreloadedFileAsync(
@@ -319,7 +326,7 @@ internal partial class PgrGameInstaller : GameInstallerBase, IDisposable
                 item.RelativeKey,
                 expectedSize,
                 item.Entry.Md5,
-                token).ConfigureAwait(false);
+                ct).ConfigureAwait(false);
 
             if (preloadedPath is not null)
             {
@@ -338,57 +345,102 @@ internal partial class PgrGameInstaller : GameInstallerBase, IDisposable
                 var preloadedInfo = new FileInfo(item.FullPath);
                 string preloadedMd5 = !string.IsNullOrWhiteSpace(item.Entry.Md5)
                     ? item.Entry.Md5.Trim().ToLowerInvariant()
-                    : await ComputeFileMd5HexAsync(item.FullPath, token).ConfigureAwait(false);
+                    : await ComputeFileMd5HexAsync(item.FullPath, ct).ConfigureAwait(false);
                 _hashCache.SetVerifiedMd5(item.RelativeKey, preloadedInfo.Length, preloadedInfo.LastWriteTimeUtc.Ticks, preloadedMd5);
 
-                downloadedBytes += expectedSize;
-                downloadedCount++;
-                ReportProgress(progressDelegate, downloadedBytes, totalBytes, downloadedCount, totalCount, 1, 2);
-                continue;
+                long updatedBytes = Interlocked.Add(ref downloadedBytes, expectedSize);
+                int updatedCount = Interlocked.Increment(ref downloadedCount);
+                ReportProgress(progressDelegate, updatedBytes, totalBytes, updatedCount, totalCount, 1, 2);
+                return;
             }
 
-            downloadedBytes += GetValidPartialDownloadLength(item.FullPath, expectedSize);
-            itemsToDownload.Add(item);
-        }
+            long partialBytes = GetValidPartialDownloadLength(item.FullPath, expectedSize);
+            if (partialBytes > 0)
+            {
+                Interlocked.Add(ref downloadedBytes, partialBytes);
+            }
 
-        if (itemsToDownload.Count > 0)
+            itemsToDownload.Add(item);
+        }).ConfigureAwait(false);
+
+        if (!itemsToDownload.IsEmpty)
         {
-            progressStateDelegate?.Invoke(InstallProgressState.Download);
+            ReportProgressState(progressStateDelegate, InstallProgressState.Download);
 
             nint throttleContext = SpeedLimiterService.CreateServiceContext();
             try
             {
-                foreach (ValidatedResourceItem item in itemsToDownload)
+                async Task DownloadOneAsync(
+                    ValidatedResourceItem item,
+                    ConcurrentBag<(ValidatedResourceItem Item, Exception Error)> failures,
+                    CancellationToken ct)
                 {
-                    token.ThrowIfCancellationRequested();
-
                     long expectedSize = (long)Math.Min(item.Entry.Size, (ulong)long.MaxValue);
                     string relativeUrl = ResolveEntryRelativeUrl(basePath, item.RelativeKey, item.Entry.FromFolder);
 
-                    await DownloadFileWithResumeAsync(
-                        cdnRoots,
-                        relativeUrl,
-                        item.FullPath,
-                        expectedSize,
-                        item.Entry.Md5,
-                        item.Entry.ChunkInfos,
-                        throttleContext,
-                        delta =>
-                        {
-                            long updated = Interlocked.Add(ref downloadedBytes, delta);
-                            long clamped = Math.Clamp(updated, 0L, totalBytes);
-                            ReportProgress(progressDelegate, clamped, totalBytes, downloadedCount, totalCount, 2, 2);
-                        },
-                        token).ConfigureAwait(false);
+                    try
+                    {
+                        await DownloadFileWithResumeAsync(
+                            cdnRoots,
+                            relativeUrl,
+                            item.FullPath,
+                            expectedSize,
+                            item.Entry.Md5,
+                            item.Entry.ChunkInfos,
+                            throttleContext,
+                            delta =>
+                            {
+                                long updated = Interlocked.Add(ref downloadedBytes, delta);
+                                long clamped = Math.Clamp(updated, 0L, totalBytes);
+                                ReportProgress(progressDelegate, clamped, totalBytes, Volatile.Read(ref downloadedCount), totalCount, 2, 2);
+                            },
+                            ct).ConfigureAwait(false);
 
-                    var fi = new FileInfo(item.FullPath);
-                    string verifiedMd5 = !string.IsNullOrWhiteSpace(item.Entry.Md5)
-                        ? item.Entry.Md5.Trim().ToLowerInvariant()
-                        : await ComputeFileMd5HexAsync(item.FullPath, token).ConfigureAwait(false);
-                    _hashCache.SetVerifiedMd5(item.RelativeKey, fi.Length, fi.LastWriteTimeUtc.Ticks, verifiedMd5);
+                        var fi = new FileInfo(item.FullPath);
+                        string verifiedMd5 = !string.IsNullOrWhiteSpace(item.Entry.Md5)
+                            ? item.Entry.Md5.Trim().ToLowerInvariant()
+                            : await ComputeFileMd5HexAsync(item.FullPath, ct).ConfigureAwait(false);
+                        _hashCache.SetVerifiedMd5(item.RelativeKey, fi.Length, fi.LastWriteTimeUtc.Ticks, verifiedMd5);
 
-                    downloadedCount++;
-                    ReportProgress(progressDelegate, Math.Clamp(Volatile.Read(ref downloadedBytes), 0L, totalBytes), totalBytes, downloadedCount, totalCount, 2, 2);
+                        int updatedCount = Interlocked.Increment(ref downloadedCount);
+                        ReportProgress(progressDelegate, Math.Clamp(Volatile.Read(ref downloadedBytes), 0L, totalBytes), totalBytes, updatedCount, totalCount, 2, 2);
+                    }
+                    catch (OperationCanceledException) when (token.IsCancellationRequested)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex) when (ex is HttpRequestException or IOException or InvalidDataException or UnauthorizedAccessException or OperationCanceledException)
+                    {
+                        failures.Add((item, ex));
+                    }
+                }
+
+                var firstPassFailures = new ConcurrentBag<(ValidatedResourceItem Item, Exception Error)>();
+                await Parallel.ForEachAsync(
+                    itemsToDownload,
+                    parallelOptions,
+                    (item, ct) => new ValueTask(DownloadOneAsync(item, firstPassFailures, ct))).ConfigureAwait(false);
+
+                if (!firstPassFailures.IsEmpty)
+                {
+                    var retryItems = new List<ValidatedResourceItem>(firstPassFailures.Count);
+                    foreach ((ValidatedResourceItem failedItem, _) in firstPassFailures)
+                    {
+                        retryItems.Add(failedItem);
+                    }
+
+                    TryLogWarning("Retrying {0} failed resource download(s) after initial parallel pass.", retryItems.Count);
+                    var retryFailures = new ConcurrentBag<(ValidatedResourceItem Item, Exception Error)>();
+
+                    await Parallel.ForEachAsync(
+                        retryItems,
+                        parallelOptions,
+                        (item, ct) => new ValueTask(DownloadOneAsync(item, retryFailures, ct))).ConfigureAwait(false);
+
+                    foreach ((_, Exception finalError) in retryFailures)
+                    {
+                        ExceptionDispatchInfo.Capture(finalError).Throw();
+                    }
                 }
             }
             finally
@@ -402,7 +454,7 @@ internal partial class PgrGameInstaller : GameInstallerBase, IDisposable
             foreach (string trackedKey in _hashCache.GetAllTrackedKeys())
             {
                 token.ThrowIfCancellationRequested();
-                if (manifestKeys.Contains(trackedKey))
+                if (manifestKeys.ContainsKey(trackedKey))
                 {
                     continue;
                 }
@@ -423,7 +475,7 @@ internal partial class PgrGameInstaller : GameInstallerBase, IDisposable
             _hashCache.Save();
             FinalizeInstalledVersionConfig(installDir, isUpdate);
             ReportProgress(progressDelegate, totalBytes, totalBytes, totalCount, totalCount, 2, 2);
-            progressStateDelegate?.Invoke(InstallProgressState.Completed);
+            ReportProgressState(progressStateDelegate, InstallProgressState.Completed);
         }
     }
 
@@ -770,7 +822,20 @@ internal partial class PgrGameInstaller : GameInstallerBase, IDisposable
         return (long)Math.Min(sum, (ulong)long.MaxValue);
     }
 
-    private static void ReportProgress(
+    private void ReportProgressState(InstallProgressStateDelegate? progressStateDelegate, InstallProgressState state)
+    {
+        if (progressStateDelegate is null)
+        {
+            return;
+        }
+
+        using (_progressCallbackLock.EnterScope())
+        {
+            progressStateDelegate(state);
+        }
+    }
+
+    private void ReportProgress(
         InstallProgressDelegate? progressDelegate,
         long downloadedBytes,
         long totalBytes,
@@ -793,7 +858,11 @@ internal partial class PgrGameInstaller : GameInstallerBase, IDisposable
             StateCount = stateCount,
             TotalStateToComplete = totalStates
         };
-        progressDelegate(in progress);
+
+        using (_progressCallbackLock.EnterScope())
+        {
+            progressDelegate(in progress);
+        }
     }
 
     private async Task<long?> TryGetPatchDownloadedSizeAsync(

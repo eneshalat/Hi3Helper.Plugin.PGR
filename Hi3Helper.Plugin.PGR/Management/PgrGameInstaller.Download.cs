@@ -12,13 +12,20 @@ using System.Threading.Tasks;
 using Hi3Helper.Plugin.Core;
 using Hi3Helper.Plugin.Core.Utility;
 using Hi3Helper.Plugin.PGR.Management.Api;
+using Microsoft.Extensions.Logging;
 
 namespace Hi3Helper.Plugin.PGR.Management;
 
 internal partial class PgrGameInstaller
 {
-    private const int DownloadBufferSize = 16 * 1024;
+    private const int DownloadBufferSize = 81920;
     private const int HashBufferSize = 1024 * 1024;
+
+    private enum ChunkedDownloadOutcome
+    {
+        Completed,
+        RangeNotSupported
+    }
 
     internal async Task DownloadFileWithResumeAsync(
         IReadOnlyList<string> cdnRoots,
@@ -66,134 +73,125 @@ internal partial class PgrGameInstaller
             return;
         }
 
+        long creditedBytes = GetValidPartialDownloadLength(destinationPath, expectedSize);
+        void SyncAggregateProgress(long targetFileBytes)
+        {
+            long clamped = Math.Clamp(targetFileBytes, 0L, expectedSize);
+            long delta = clamped - creditedBytes;
+            if (delta != 0)
+            {
+                creditedBytes = clamped;
+                onBytesDelta?.Invoke(delta);
+            }
+        }
+
         if (File.Exists(tempPartPath))
         {
             long existingPartSize = new FileInfo(tempPartPath).Length;
             if (existingPartSize > expectedSize)
             {
                 DeleteFileIfExists(tempPartPath);
+                SyncAggregateProgress(0);
             }
             else if (existingPartSize == expectedSize)
             {
                 if (await VerifyDownloadedFileAsync(tempPartPath, expectedSize, expectedMd5, chunkInfos, token).ConfigureAwait(false))
                 {
                     File.Move(tempPartPath, destinationPath, overwrite: true);
+                    SyncAggregateProgress(expectedSize);
                     SharedStaticV1Ext.InvokePerFileProgress(expectedSize, expectedSize);
                     return;
                 }
 
-                DeleteFileIfExists(tempPartPath);
-                onBytesDelta?.Invoke(-existingPartSize);
+                // Preserve .pgrdl if per-chunk MD5s exist so chunked resume can re-fetch only corrupt chunks.
+                if (!HasPerChunkMd5(chunkInfos))
+                {
+                    DeleteFileIfExists(tempPartPath);
+                    SyncAggregateProgress(0);
+                }
             }
         }
 
+        bool useChunked = HasValidContiguousChunks(chunkInfos, expectedSize);
+        long[]? chunkTracked = useChunked ? InitializeChunkTrackedSizes(chunkInfos!, creditedBytes) : null;
         Exception? lastException = null;
 
         foreach (string cdnRoot in cdnRoots)
         {
             token.ThrowIfCancellationRequested();
 
-            Uri targetUri = KuroApiClient.BuildCdnUri(cdnRoot, relativeUrl);
-            long fileDownloaded = 0;
+            Uri primaryUri = KuroApiClient.BuildCdnUri(cdnRoot, relativeUrl);
+            Uri[] candidateUris = KuroApiClient.TryCreateReEncodedUri(primaryUri, out Uri reEncodedUri)
+                ? [primaryUri, reEncodedUri]
+                : [primaryUri];
 
-            try
+            foreach (Uri targetUri in candidateUris)
             {
-                await using (var targetStream = new FileStream(
-                    tempPartPath,
-                    FileMode.OpenOrCreate,
-                    FileAccess.ReadWrite,
-                    FileShare.None,
-                    bufferSize: 4096,
-                    useAsync: true))
+                token.ThrowIfCancellationRequested();
+
+                try
                 {
-                    long existingOffset = targetStream.Length;
-                    if (existingOffset > expectedSize)
+                    bool fallbackToWholeFile = !useChunked;
+                    if (useChunked)
                     {
-                        targetStream.SetLength(0);
-                        existingOffset = 0;
+                        ChunkedDownloadOutcome chunkOutcome = await DownloadChunkedFromUriAsync(
+                            targetUri,
+                            tempPartPath,
+                            expectedSize,
+                            chunkInfos!,
+                            chunkTracked!,
+                            throttleContext,
+                            syncTarget => SyncAggregateProgress(syncTarget),
+                            token).ConfigureAwait(false);
+
+                        if (chunkOutcome == ChunkedDownloadOutcome.RangeNotSupported)
+                        {
+                            fallbackToWholeFile = true;
+                        }
                     }
 
-                    targetStream.Seek(existingOffset, SeekOrigin.Begin);
-                    fileDownloaded = existingOffset;
-                    SharedStaticV1Ext.InvokePerFileProgress(fileDownloaded, expectedSize);
-
-                    var options = new RetryableCopyToStreamTaskOptions
+                    if (fallbackToWholeFile)
                     {
-                        MaxBufferSize = DownloadBufferSize,
-                        MaxRetryCount = 5,
-                        MaxTimeoutSeconds = 10,
-                        RetryDelaySeconds = 1,
-                        IsDisposeTargetStream = false,
-                        SpeedLimiterServiceContext = throttleContext
-                    };
+                        await DownloadWholeFileFromUriAsync(
+                            targetUri,
+                            tempPartPath,
+                            expectedSize,
+                            throttleContext,
+                            SyncAggregateProgress,
+                            token).ConfigureAwait(false);
+                    }
 
-                    using RetryableCopyToStreamTask copyTask = RetryableCopyToStreamTask.CreateTask(
-                        async (_, attemptToken) =>
-                        {
-                            long currentOffset = targetStream.Position;
-                            return await OpenDownloadStreamAsync(
-                                targetUri,
-                                currentOffset,
-                                targetStream,
-                                rewoundOffset =>
-                                {
-                                    fileDownloaded = 0;
-                                    SharedStaticV1Ext.InvokePerFileProgress(0, expectedSize);
-                                    onBytesDelta?.Invoke(-rewoundOffset);
-                                },
-                                adjustedOffset =>
-                                {
-                                    long delta = adjustedOffset - fileDownloaded;
-                                    fileDownloaded = adjustedOffset;
-                                    SharedStaticV1Ext.InvokePerFileProgress(fileDownloaded, expectedSize);
-                                    if (delta != 0)
-                                    {
-                                        onBytesDelta?.Invoke(delta);
-                                    }
-                                },
-                                attemptToken).ConfigureAwait(false);
-                        },
-                        targetStream,
-                        options);
+                    if (await VerifyDownloadedFileAsync(tempPartPath, expectedSize, expectedMd5, chunkInfos, token).ConfigureAwait(false))
+                    {
+                        File.Move(tempPartPath, destinationPath, overwrite: true);
+                        SyncAggregateProgress(expectedSize);
+                        SharedStaticV1Ext.InvokePerFileProgress(expectedSize, expectedSize);
+                        return;
+                    }
 
-                    await copyTask.StartTaskAsync(
-                        read =>
-                        {
-                            fileDownloaded += read;
-                            SharedStaticV1Ext.InvokePerFileProgress(fileDownloaded, expectedSize);
-                            onBytesDelta?.Invoke(read);
-                        },
-                        token).ConfigureAwait(false);
+                    DeleteFileIfExists(tempPartPath);
+                    SyncAggregateProgress(0);
+                    if (chunkTracked is not null)
+                    {
+                        Array.Clear(chunkTracked);
+                    }
 
-                    await targetStream.FlushAsync(token).ConfigureAwait(false);
+                    lastException = new InvalidDataException(
+                        $"Downloaded file '{destinationPath}' from '{targetUri}' failed size or MD5 verification.");
                 }
-
-                if (await VerifyDownloadedFileAsync(tempPartPath, expectedSize, expectedMd5, chunkInfos, token).ConfigureAwait(false))
+                catch (OperationCanceledException) when (token.IsCancellationRequested)
                 {
-                    File.Move(tempPartPath, destinationPath, overwrite: true);
-                    SharedStaticV1Ext.InvokePerFileProgress(expectedSize, expectedSize);
-                    return;
+                    SyncAggregateProgress(GetValidPartialDownloadLength(destinationPath, expectedSize));
+                    throw;
                 }
-
-                long failedLength = File.Exists(tempPartPath) ? new FileInfo(tempPartPath).Length : fileDownloaded;
-                DeleteFileIfExists(tempPartPath);
-                if (failedLength > 0)
+                catch (Exception ex) when (ex is HttpRequestException or IOException or OperationCanceledException or InvalidDataException)
                 {
-                    onBytesDelta?.Invoke(-failedLength);
+                    lastException = ex;
                 }
-
-                lastException = new InvalidDataException(
-                    $"Downloaded file '{destinationPath}' from '{targetUri}' failed size or MD5 verification.");
-            }
-            catch (OperationCanceledException) when (token.IsCancellationRequested)
-            {
-                throw;
-            }
-            catch (Exception ex) when (ex is HttpRequestException or IOException or OperationCanceledException or InvalidDataException)
-            {
-                lastException = ex;
             }
         }
+
+        SyncAggregateProgress(GetValidPartialDownloadLength(destinationPath, expectedSize));
 
         if (lastException is not null)
         {
@@ -201,6 +199,253 @@ internal partial class PgrGameInstaller
         }
 
         throw new HttpRequestException($"Failed to download '{relativeUrl}' from all CDN roots.");
+    }
+
+    private async Task DownloadWholeFileFromUriAsync(
+        Uri targetUri,
+        string tempPartPath,
+        long expectedSize,
+        nint throttleContext,
+        Action<long> syncAggregateProgress,
+        CancellationToken token)
+    {
+        long fileDownloaded = 0;
+        long? expectedTransferLength = null;
+        long attemptStartOffset = 0;
+
+        await using var targetStream = new FileStream(
+            tempPartPath,
+            FileMode.OpenOrCreate,
+            FileAccess.ReadWrite,
+            FileShare.None,
+            bufferSize: DownloadBufferSize,
+            useAsync: true);
+
+        long existingOffset = targetStream.Length;
+        if (existingOffset > expectedSize)
+        {
+            targetStream.SetLength(0);
+            existingOffset = 0;
+            syncAggregateProgress(0);
+        }
+
+        targetStream.Seek(existingOffset, SeekOrigin.Begin);
+        fileDownloaded = existingOffset;
+        SharedStaticV1Ext.InvokePerFileProgress(fileDownloaded, expectedSize);
+
+        var options = new RetryableCopyToStreamTaskOptions
+        {
+            MaxBufferSize = DownloadBufferSize,
+            MaxRetryCount = 5,
+            MaxTimeoutSeconds = 10,
+            RetryDelaySeconds = 1,
+            IsDisposeTargetStream = false,
+            SpeedLimiterServiceContext = throttleContext
+        };
+
+        using RetryableCopyToStreamTask copyTask = RetryableCopyToStreamTask.CreateTask(
+            async (_, attemptToken) =>
+            {
+                long currentOffset = targetStream.Position;
+                (Stream stream, long startOffset, long? transferLength) = await OpenDownloadStreamAsync(
+                    targetUri,
+                    currentOffset,
+                    expectedSize,
+                    targetStream,
+                    () =>
+                    {
+                        fileDownloaded = 0;
+                        SharedStaticV1Ext.InvokePerFileProgress(0, expectedSize);
+                        syncAggregateProgress(0);
+                    },
+                    adjustedOffset =>
+                    {
+                        fileDownloaded = adjustedOffset;
+                        SharedStaticV1Ext.InvokePerFileProgress(fileDownloaded, expectedSize);
+                        syncAggregateProgress(adjustedOffset);
+                    },
+                    attemptToken).ConfigureAwait(false);
+
+                attemptStartOffset = startOffset;
+                expectedTransferLength = transferLength;
+                return stream;
+            },
+            targetStream,
+            options);
+
+        await copyTask.StartTaskAsync(
+            read =>
+            {
+                fileDownloaded += read;
+                SharedStaticV1Ext.InvokePerFileProgress(fileDownloaded, expectedSize);
+                syncAggregateProgress(fileDownloaded);
+            },
+            token).ConfigureAwait(false);
+
+        await targetStream.FlushAsync(token).ConfigureAwait(false);
+
+        if (expectedTransferLength.HasValue &&
+            targetStream.Length - attemptStartOffset != expectedTransferLength.Value)
+        {
+            throw new InvalidDataException(
+                $"Incomplete download response from '{targetUri}': expected {expectedTransferLength.Value} bytes from offset {attemptStartOffset}, got {targetStream.Length - attemptStartOffset}.");
+        }
+    }
+
+    private async Task<ChunkedDownloadOutcome> DownloadChunkedFromUriAsync(
+        Uri targetUri,
+        string tempPartPath,
+        long expectedSize,
+        KuroChunkInfo[] chunkInfos,
+        long[] chunkTracked,
+        nint throttleContext,
+        Action<long> syncAggregateProgress,
+        CancellationToken token)
+    {
+        HttpClient client = GetDownloadHttpClient();
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(DownloadBufferSize);
+
+        try
+        {
+            await using var fs = new FileStream(
+                tempPartPath,
+                FileMode.OpenOrCreate,
+                FileAccess.ReadWrite,
+                FileShare.None,
+                bufferSize: DownloadBufferSize,
+                options: FileOptions.Asynchronous | FileOptions.SequentialScan);
+
+            if (fs.Length > expectedSize)
+            {
+                fs.SetLength(expectedSize);
+            }
+
+            long totalTracked = SumChunkTracked(chunkTracked);
+
+            for (int chunkIdx = 0; chunkIdx < chunkInfos.Length; chunkIdx++)
+            {
+                token.ThrowIfCancellationRequested();
+
+                KuroChunkInfo chunk = chunkInfos[chunkIdx];
+                long start = (long)chunk.Start;
+                long end = (long)chunk.End;
+                long length = end - start + 1;
+                long available = Math.Clamp(fs.Length - start, 0L, length);
+                bool hasHash = !string.IsNullOrWhiteSpace(chunk.Md5);
+
+                if (available == length &&
+                    (!hasHash || await ChunkMatchesAsync(fs, start, length, chunk.Md5!, buffer, token).ConfigureAwait(false)))
+                {
+                    long delta = length - chunkTracked[chunkIdx];
+                    if (delta != 0)
+                    {
+                        chunkTracked[chunkIdx] = length;
+                        totalTracked += delta;
+                        syncAggregateProgress(totalTracked);
+                    }
+
+                    SharedStaticV1Ext.InvokePerFileProgress(end + 1, expectedSize);
+                    continue;
+                }
+
+                long resume = hasHash ? 0L : available;
+                if (chunkTracked[chunkIdx] != resume)
+                {
+                    totalTracked += resume - chunkTracked[chunkIdx];
+                    chunkTracked[chunkIdx] = resume;
+                    syncAggregateProgress(totalTracked);
+                }
+
+                long chunkDownloaded = resume;
+                SharedStaticV1Ext.InvokePerFileProgress(start + resume, expectedSize);
+
+                using var request = new HttpRequestMessage(HttpMethod.Get, targetUri);
+                request.Headers.Range = new RangeHeaderValue(start + resume, end);
+
+                using HttpResponseMessage response = await client
+                    .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token)
+                    .ConfigureAwait(false);
+
+                if (response.StatusCode == HttpStatusCode.OK)
+                {
+                    return ChunkedDownloadOutcome.RangeNotSupported;
+                }
+
+                if (response.StatusCode != HttpStatusCode.PartialContent)
+                {
+                    string bodyPreview = await ReadBoundedErrorPreviewAsync(response, token).ConfigureAwait(false);
+                    TryLogWarning(
+                        "Chunk GET failed HTTP {0} for '{1}' (range {2}-{3}). Body preview: {4}",
+                        (int)response.StatusCode,
+                        targetUri,
+                        start + resume,
+                        end,
+                        bodyPreview);
+
+                    throw new HttpRequestException(
+                        $"Chunk download failed with HTTP {(int)response.StatusCode} for '{targetUri}' (bytes {start + resume}-{end}).",
+                        null,
+                        response.StatusCode);
+                }
+
+                ContentRangeHeaderValue? range = response.Content.Headers.ContentRange;
+                if (range is null ||
+                    !string.Equals(range.Unit, "bytes", StringComparison.OrdinalIgnoreCase) ||
+                    range.From != start + resume ||
+                    range.To != end ||
+                    range.Length != expectedSize)
+                {
+                    throw new InvalidDataException(
+                        $"Invalid Content-Range response for chunk {start + resume}-{end}/{expectedSize} from '{targetUri}'.");
+                }
+
+                await using Stream content = await response.Content.ReadAsStreamAsync(token).ConfigureAwait(false);
+                fs.Position = start + resume;
+                long remaining = length - resume;
+
+                while (remaining > 0)
+                {
+                    int toRead = (int)Math.Min(buffer.Length, remaining);
+                    int read = await content.ReadAsync(buffer.AsMemory(0, toRead), token).ConfigureAwait(false);
+                    if (read == 0)
+                    {
+                        throw new EndOfStreamException(
+                            $"Incomplete chunk response for {start + resume}-{end} from '{targetUri}'.");
+                    }
+
+                    await fs.WriteAsync(buffer.AsMemory(0, read), token).ConfigureAwait(false);
+                    remaining -= read;
+                    chunkDownloaded += read;
+                    chunkTracked[chunkIdx] = chunkDownloaded;
+                    totalTracked += read;
+                    SharedStaticV1Ext.InvokePerFileProgress(start + chunkDownloaded, expectedSize);
+                    syncAggregateProgress(totalTracked);
+                    await SpeedLimiterService.AddBytesOrWaitAsync(throttleContext, read, token).ConfigureAwait(false);
+                }
+
+                if (await content.ReadAsync(buffer.AsMemory(0, 1), token).ConfigureAwait(false) != 0)
+                {
+                    throw new InvalidDataException(
+                        $"Chunk response exceeded requested range {start + resume}-{end} from '{targetUri}'.");
+                }
+
+                if (hasHash && !await ChunkMatchesAsync(fs, start, length, chunk.Md5!, buffer, token).ConfigureAwait(false))
+                {
+                    totalTracked -= chunkTracked[chunkIdx];
+                    chunkTracked[chunkIdx] = 0;
+                    syncAggregateProgress(totalTracked);
+                    throw new InvalidDataException($"Chunk MD5 mismatch for bytes {start}-{end} of '{targetUri}'.");
+                }
+            }
+
+            fs.SetLength(expectedSize);
+            await fs.FlushAsync(token).ConfigureAwait(false);
+            return ChunkedDownloadOutcome.Completed;
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
     }
 
     internal static async Task<string> ComputeFileMd5HexAsync(string path, CancellationToken token)
@@ -233,11 +478,12 @@ internal partial class PgrGameInstaller
         }
     }
 
-    private async Task<Stream> OpenDownloadStreamAsync(
+    private async Task<(Stream Stream, long StartOffset, long? ExpectedTransferLength)> OpenDownloadStreamAsync(
         Uri targetUri,
         long currentOffset,
+        long expectedSize,
         FileStream targetStream,
-        Action<long> onRewoundToZero,
+        Action onRewoundToZero,
         Action<long> onAdjustedOffset,
         CancellationToken token)
     {
@@ -261,12 +507,13 @@ internal partial class PgrGameInstaller
             {
                 targetStream.SetLength(0);
                 targetStream.Position = 0;
-                onRewoundToZero(currentOffset);
+                onRewoundToZero();
 
                 using var freshRequest = new HttpRequestMessage(HttpMethod.Get, targetUri);
                 response = await client
                     .SendAsync(freshRequest, HttpCompletionOption.ResponseHeadersRead, token)
                     .ConfigureAwait(false);
+                currentOffset = 0;
             }
             else
             {
@@ -280,42 +527,209 @@ internal partial class PgrGameInstaller
         if (!response.IsSuccessStatusCode)
         {
             HttpStatusCode statusCode = response.StatusCode;
+            string bodyPreview = await ReadBoundedErrorPreviewAsync(response, token).ConfigureAwait(false);
             response.Dispose();
+            TryLogWarning("Download GET failed HTTP {0} for '{1}'. Body preview: {2}", (int)statusCode, targetUri, bodyPreview);
             throw new HttpRequestException(
                 $"Download request failed with HTTP {(int)statusCode} for '{targetUri}'.",
                 null,
                 statusCode);
         }
 
-        if (currentOffset > 0)
-        {
-            if (response.StatusCode == HttpStatusCode.OK)
-            {
-                targetStream.SetLength(0);
-                targetStream.Position = 0;
-                onRewoundToZero(currentOffset);
-            }
-            else if (response.StatusCode == HttpStatusCode.PartialContent &&
-                     response.Content.Headers.ContentRange?.From is long rangeFrom &&
-                     rangeFrom != currentOffset)
-            {
-                if (rangeFrom < 0 || rangeFrom > currentOffset)
-                {
-                    response.Dispose();
-                    throw new HttpRequestException(
-                        $"Server returned invalid Content-Range start {rangeFrom} for requested offset {currentOffset} at '{targetUri}'.",
-                        null,
-                        HttpStatusCode.PartialContent);
-                }
+        long actualStartOffset = currentOffset;
+        long? expectedTransferLength;
 
+        if (currentOffset == 0)
+        {
+            if (response.StatusCode == HttpStatusCode.PartialContent)
+            {
+                response.Dispose();
+                throw new InvalidDataException($"Unexpected 206 PartialContent response for full download '{targetUri}'.");
+            }
+
+            expectedTransferLength = response.Content.Headers.ContentLength;
+        }
+        else if (response.StatusCode == HttpStatusCode.OK)
+        {
+            targetStream.SetLength(0);
+            targetStream.Position = 0;
+            onRewoundToZero();
+            actualStartOffset = 0;
+            expectedTransferLength = response.Content.Headers.ContentLength;
+        }
+        else if (response.StatusCode == HttpStatusCode.PartialContent)
+        {
+            ContentRangeHeaderValue? range = response.Content.Headers.ContentRange;
+            if (range is null ||
+                !string.Equals(range.Unit, "bytes", StringComparison.OrdinalIgnoreCase) ||
+                range.From is not long rangeFrom ||
+                range.To is not long rangeTo ||
+                range.Length is not long rangeLength ||
+                rangeFrom < 0 ||
+                rangeFrom > currentOffset ||
+                rangeFrom > rangeTo ||
+                rangeTo != rangeLength - 1 ||
+                (expectedSize > 0 && rangeLength != expectedSize))
+            {
+                response.Dispose();
+                throw new InvalidDataException($"Server returned invalid Content-Range on resumed download '{targetUri}'.");
+            }
+
+            if (rangeFrom != currentOffset)
+            {
                 targetStream.SetLength(rangeFrom);
                 targetStream.Position = rangeFrom;
                 onAdjustedOffset(rangeFrom);
+                actualStartOffset = rangeFrom;
             }
+
+            expectedTransferLength = rangeLength - actualStartOffset;
+        }
+        else
+        {
+            expectedTransferLength = response.Content.Headers.ContentLength;
         }
 
         Stream contentStream = await response.Content.ReadAsStreamAsync(token).ConfigureAwait(false);
-        return new ResponseOwnedStream(response, contentStream);
+        return (new ResponseOwnedStream(response, contentStream), actualStartOffset, expectedTransferLength);
+    }
+
+    private static bool HasValidContiguousChunks(KuroChunkInfo[]? chunkInfos, long expectedSize)
+    {
+        if (chunkInfos is null || chunkInfos.Length == 0 || expectedSize <= 0)
+        {
+            return false;
+        }
+
+        long expectedStart = 0;
+        foreach (KuroChunkInfo? chunk in chunkInfos)
+        {
+            if (chunk is null ||
+                chunk.Start != (ulong)expectedStart ||
+                chunk.End < chunk.Start ||
+                chunk.End >= (ulong)long.MaxValue)
+            {
+                return false;
+            }
+
+            expectedStart = checked((long)chunk.End + 1);
+        }
+
+        return expectedStart == expectedSize;
+    }
+
+    private static long[] InitializeChunkTrackedSizes(KuroChunkInfo[] chunkInfos, long preSeededBytes)
+    {
+        var tracked = new long[chunkInfos.Length];
+        for (int i = 0; i < chunkInfos.Length; i++)
+        {
+            long start = (long)chunkInfos[i].Start;
+            long length = (long)(chunkInfos[i].End - chunkInfos[i].Start + 1);
+            tracked[i] = Math.Clamp(preSeededBytes - start, 0L, length);
+        }
+
+        return tracked;
+    }
+
+    private static long SumChunkTracked(long[] chunkTracked)
+    {
+        long sum = 0;
+        foreach (long v in chunkTracked)
+        {
+            sum += v;
+        }
+
+        return sum;
+    }
+
+    private static bool HasPerChunkMd5(KuroChunkInfo[]? chunkInfos)
+    {
+        if (chunkInfos is null || chunkInfos.Length == 0)
+        {
+            return false;
+        }
+
+        foreach (KuroChunkInfo? chunk in chunkInfos)
+        {
+            if (chunk is null || string.IsNullOrWhiteSpace(chunk.Md5))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static async Task<bool> ChunkMatchesAsync(
+        FileStream stream,
+        long start,
+        long length,
+        string expectedMd5,
+        byte[] buffer,
+        CancellationToken token)
+    {
+        stream.Position = start;
+        using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.MD5);
+        long remaining = length;
+
+        while (remaining > 0)
+        {
+            int toRead = (int)Math.Min(buffer.Length, remaining);
+            int read = await stream.ReadAsync(buffer.AsMemory(0, toRead), token).ConfigureAwait(false);
+            if (read == 0)
+            {
+                return false;
+            }
+
+            hasher.AppendData(buffer, 0, read);
+            remaining -= read;
+        }
+
+        string actual = Convert.ToHexStringLower(hasher.GetHashAndReset());
+        return string.Equals(actual, expectedMd5.Trim(), StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static async Task<string> ReadBoundedErrorPreviewAsync(HttpResponseMessage response, CancellationToken token)
+    {
+        try
+        {
+            await using Stream stream = await response.Content.ReadAsStreamAsync(token).ConfigureAwait(false);
+            byte[] buf = new byte[512];
+            int totalRead = 0;
+            while (totalRead < buf.Length)
+            {
+                int read = await stream.ReadAsync(buf.AsMemory(totalRead, buf.Length - totalRead), token).ConfigureAwait(false);
+                if (read == 0)
+                {
+                    break;
+                }
+
+                totalRead += read;
+            }
+
+            if (totalRead == 0)
+            {
+                return string.Empty;
+            }
+
+            string text = System.Text.Encoding.UTF8.GetString(buf, 0, totalRead).Trim();
+            return text.Length > 200 ? text[..200] + "..." : text;
+        }
+        catch (Exception ex) when (ex is HttpRequestException or IOException or OperationCanceledException)
+        {
+            return string.Empty;
+        }
+    }
+
+    private static void TryLogWarning(string message, params object?[] args)
+    {
+        try
+        {
+            SharedStatic.InstanceLogger?.LogWarning(message, args);
+        }
+        catch
+        {
+        }
     }
 
     private static async Task<bool> VerifyDownloadedFileAsync(

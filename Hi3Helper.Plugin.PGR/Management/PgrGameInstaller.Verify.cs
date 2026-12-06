@@ -2,6 +2,8 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
+using System.Net.Http;
+using System.Runtime.ExceptionServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Hi3Helper.Plugin.Core.Management;
@@ -31,7 +33,7 @@ internal partial class PgrGameInstaller
         EnsureActive();
 
         string installDir = EnsureAndGetGamePath();
-        progressStateDelegate?.Invoke(InstallProgressState.Preparing);
+        ReportProgressState(progressStateDelegate, InstallProgressState.Preparing);
 
         await InitAsync(token).ConfigureAwait(false);
 
@@ -59,7 +61,7 @@ internal partial class PgrGameInstaller
             CancellationToken = token
         };
 
-        progressStateDelegate?.Invoke(InstallProgressState.Verify);
+        ReportProgressState(progressStateDelegate, InstallProgressState.Verify);
 
         await Parallel.ForEachAsync(items, parallelOptions, async (item, ct) =>
         {
@@ -163,7 +165,7 @@ internal partial class PgrGameInstaller
             if (repairList.Count > 0)
             {
                 Directory.CreateDirectory(installDir);
-                progressStateDelegate?.Invoke(InstallProgressState.Download);
+                ReportProgressState(progressStateDelegate, InstallProgressState.Download);
 
                 long repairTotalBytes = 0;
                 long repairedBytes = 0;
@@ -179,37 +181,81 @@ internal partial class PgrGameInstaller
                 nint throttleContext = SpeedLimiterService.CreateServiceContext();
                 try
                 {
-                    foreach (ValidatedResourceItem item in repairList)
+                    var repairParallelOptions = new ParallelOptions
                     {
-                        token.ThrowIfCancellationRequested();
+                        MaxDegreeOfParallelism = Math.Max(1, Environment.ProcessorCount),
+                        CancellationToken = token
+                    };
 
+                    async Task RepairOneAsync(
+                        ValidatedResourceItem item,
+                        ConcurrentBag<(ValidatedResourceItem Item, Exception Error)> failures,
+                        CancellationToken ct)
+                    {
                         long expectedSize = (long)Math.Min(item.Entry.Size, (ulong)long.MaxValue);
                         string relativeUrl = ResolveEntryRelativeUrl(basePath, item.RelativeKey, item.Entry.FromFolder);
 
-                        await DownloadFileWithResumeAsync(
-                            cdnRoots,
-                            relativeUrl,
-                            item.FullPath,
-                            expectedSize,
-                            item.Entry.Md5,
-                            item.Entry.ChunkInfos,
-                            throttleContext,
-                            delta =>
-                            {
-                                long current = Math.Clamp(Interlocked.Add(ref repairedBytes, delta), 0L, repairTotalBytes);
-                                ReportProgress(progressDelegate, current, repairTotalBytes, repairedCount, repairList.Count, 2, 2);
-                            },
-                            token).ConfigureAwait(false);
+                        try
+                        {
+                            await DownloadFileWithResumeAsync(
+                                cdnRoots,
+                                relativeUrl,
+                                item.FullPath,
+                                expectedSize,
+                                item.Entry.Md5,
+                                item.Entry.ChunkInfos,
+                                throttleContext,
+                                delta =>
+                                {
+                                    long current = Math.Clamp(Interlocked.Add(ref repairedBytes, delta), 0L, repairTotalBytes);
+                                    ReportProgress(progressDelegate, current, repairTotalBytes, Volatile.Read(ref repairedCount), repairList.Count, 2, 2);
+                                },
+                                ct).ConfigureAwait(false);
 
-                        var repairedInfo = new FileInfo(item.FullPath);
-                        string verifiedMd5 = !string.IsNullOrWhiteSpace(item.Entry.Md5)
-                            ? item.Entry.Md5.Trim().ToLowerInvariant()
-                            : await ComputeFileMd5HexAsync(item.FullPath, token).ConfigureAwait(false);
+                            var repairedInfo = new FileInfo(item.FullPath);
+                            string verifiedMd5 = !string.IsNullOrWhiteSpace(item.Entry.Md5)
+                                ? item.Entry.Md5.Trim().ToLowerInvariant()
+                                : await ComputeFileMd5HexAsync(item.FullPath, ct).ConfigureAwait(false);
 
-                        _hashCache.SetVerifiedMd5(item.RelativeKey, repairedInfo.Length, repairedInfo.LastWriteTimeUtc.Ticks, verifiedMd5);
-                        repairedCount++;
-                        repairedFiles++;
-                        ReportProgress(progressDelegate, Math.Clamp(Volatile.Read(ref repairedBytes), 0L, repairTotalBytes), repairTotalBytes, repairedCount, repairList.Count, 2, 2);
+                            _hashCache.SetVerifiedMd5(item.RelativeKey, repairedInfo.Length, repairedInfo.LastWriteTimeUtc.Ticks, verifiedMd5);
+                            int updatedCount = Interlocked.Increment(ref repairedCount);
+                            Interlocked.Increment(ref repairedFiles);
+                            ReportProgress(progressDelegate, Math.Clamp(Volatile.Read(ref repairedBytes), 0L, repairTotalBytes), repairTotalBytes, updatedCount, repairList.Count, 2, 2);
+                        }
+                        catch (OperationCanceledException) when (token.IsCancellationRequested)
+                        {
+                            throw;
+                        }
+                        catch (Exception ex) when (ex is HttpRequestException or IOException or InvalidDataException or UnauthorizedAccessException or OperationCanceledException)
+                        {
+                            failures.Add((item, ex));
+                        }
+                    }
+
+                    var firstFailures = new ConcurrentBag<(ValidatedResourceItem Item, Exception Error)>();
+                    await Parallel.ForEachAsync(
+                        repairList,
+                        repairParallelOptions,
+                        (item, ct) => new ValueTask(RepairOneAsync(item, firstFailures, ct))).ConfigureAwait(false);
+
+                    if (!firstFailures.IsEmpty)
+                    {
+                        var retryTargets = new List<ValidatedResourceItem>(firstFailures.Count);
+                        foreach ((ValidatedResourceItem failedItem, _) in firstFailures)
+                        {
+                            retryTargets.Add(failedItem);
+                        }
+
+                        var retryFailures = new ConcurrentBag<(ValidatedResourceItem Item, Exception Error)>();
+                        await Parallel.ForEachAsync(
+                            retryTargets,
+                            repairParallelOptions,
+                            (item, ct) => new ValueTask(RepairOneAsync(item, retryFailures, ct))).ConfigureAwait(false);
+
+                        foreach ((_, Exception finalError) in retryFailures)
+                        {
+                            ExceptionDispatchInfo.Capture(finalError).Throw();
+                        }
                     }
                 }
                 finally
@@ -220,7 +266,7 @@ internal partial class PgrGameInstaller
         }
 
         _hashCache.Save();
-        progressStateDelegate?.Invoke(InstallProgressState.Completed);
+        ReportProgressState(progressStateDelegate, InstallProgressState.Completed);
 
         return new VerifyAndRepairResult
         {

@@ -339,6 +339,7 @@ internal partial class PgrLauncherApiMedia : LauncherApiMediaBase, IDisposable
             span[i].Dispose();
         }
 
+        span.Clear();
         memory.ForceDispose();
         memory = PluginDisposableMemory<T>.Empty;
     }

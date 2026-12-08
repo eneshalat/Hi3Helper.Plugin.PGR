@@ -547,16 +547,32 @@ internal static unsafe class HPatchZNative
 
     private static void DisposeDiffInfoSafe(ref HDiffInfo info)
     {
-        if (info.MetadataP is not null && info.MagicType == HDiffMagic.HDiff19)
+        if (info.MetadataP is not null)
         {
-            var dm = (DirectoryPatchMetadata*)info.MetadataP;
-            if (dm->PatchMetadataP is not null)
+            if (info.MagicType == HDiffMagic.HDiff19)
             {
-                PatchMetadata* pm = dm->PatchMetadataP;
+                var dm = (DirectoryPatchMetadata*)info.MetadataP;
+                if (dm->PatchMetadataP is not null)
+                {
+                    PatchMetadata* innerPm = dm->PatchMetadataP;
+                    innerPm->Dispose();
+                    NativeMemory.Clear(innerPm, (nuint)sizeof(PatchMetadata));
+                    NativeMemory.Free(innerPm);
+                    dm->PatchMetadataP = null;
+                }
+
+                dm->Dispose();
+                NativeMemory.Clear(dm, (nuint)sizeof(DirectoryPatchMetadata));
+                NativeMemory.Free(dm);
+                info.MetadataP = null;
+            }
+            else if (info.MagicType == HDiffMagic.HDiff13)
+            {
+                var pm = (PatchMetadata*)info.MetadataP;
                 pm->Dispose();
                 NativeMemory.Clear(pm, (nuint)sizeof(PatchMetadata));
                 NativeMemory.Free(pm);
-                dm->PatchMetadataP = null;
+                info.MetadataP = null;
             }
         }
 

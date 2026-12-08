@@ -21,6 +21,7 @@ TestResults/
 
 # Local agent / superpowers scratch
 .superpowers/
+.worktrees/
 
 # OS / Logs
 Thumbs.db

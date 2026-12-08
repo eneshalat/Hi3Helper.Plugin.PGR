@@ -73,15 +73,10 @@ jobs:
             throw "Release tag name could not be determined."
           }
 
-          $assets = @(
-            (Get-Item "dist/PGR.dll").FullName,
-            (Get-Item "dist/manifest.json").FullName
-          )
-          $assets += @(Get-ChildItem -Path "dist" -Filter "*.pdb" -File | ForEach-Object { $_.FullName })
-          $assets += @(Get-ChildItem -Path "dist" -Filter "*.zip" -File | ForEach-Object { $_.FullName })
+          $assets = @(Get-ChildItem -Path "dist" -Filter "PGR_*_API-*.zip" -File | ForEach-Object { $_.FullName })
 
           if ($assets.Count -eq 0) {
-            throw "No release assets found in ./dist."
+            throw "No API release zip found in ./dist."
           }
 
           $tagMessage = (git for-each-ref "refs/tags/$tag" --format="%(contents)" | Out-String).Trim()

@@ -22,8 +22,8 @@ internal partial class PgrLauncherApiMedia : LauncherApiMediaBase, IDisposable
     private long _disposeEpoch;
     private LauncherBackgroundFlag _backgroundFlag = LauncherBackgroundFlag.None;
     private LauncherBackgroundFlag _logoFlag = LauncherBackgroundFlag.None;
-    private PluginDisposableMemory<LauncherPathEntry> _backgroundEntries = PluginDisposableMemory<LauncherPathEntry>.Empty;
-    private PluginDisposableMemory<LauncherPathEntry> _logoEntries = PluginDisposableMemory<LauncherPathEntry>.Empty;
+    private string? _backgroundUrl;
+    private string? _logoUrl;
 
     public PgrLauncherApiMedia(
         PgrRegionDefinition region,
@@ -118,18 +118,24 @@ internal partial class PgrLauncherApiMedia : LauncherApiMediaBase, IDisposable
 
     public override void GetBackgroundEntries(out nint handle, out int count, out bool isDisposable, out bool isAllocated)
     {
+        string? url;
         using (ThisInstanceLock.EnterScope())
         {
-            ExportMemory(_backgroundEntries, out handle, out count, out isDisposable, out isAllocated);
+            url = _backgroundUrl;
         }
+
+        ExportSinglePathEntry(url, out handle, out count, out isDisposable, out isAllocated);
     }
 
     public override void GetLogoOverlayEntries(out nint handle, out int count, out bool isDisposable, out bool isAllocated)
     {
+        string? url;
         using (ThisInstanceLock.EnterScope())
         {
-            ExportMemory(_logoEntries, out handle, out count, out isDisposable, out isAllocated);
+            url = _logoUrl;
         }
+
+        ExportSinglePathEntry(url, out handle, out count, out isDisposable, out isAllocated);
     }
 
     public override void Free() => Dispose();
@@ -224,44 +230,38 @@ internal partial class PgrLauncherApiMedia : LauncherApiMediaBase, IDisposable
                 throw new ObjectDisposedException(GetType().FullName);
             }
 
-            PluginDisposableMemory<LauncherPathEntry> nextBgEntries = AllocateSinglePathEntry(nextBgUrl);
-            PluginDisposableMemory<LauncherPathEntry> nextLogoEntries;
-            try
-            {
-                nextLogoEntries = AllocateSinglePathEntry(nextLogoUrl);
-            }
-            catch
-            {
-                FreeDisposableMemory(ref nextBgEntries);
-                throw;
-            }
-
-            FreeDisposableMemory(ref _backgroundEntries);
-            FreeDisposableMemory(ref _logoEntries);
-
             _backgroundFlag = nextBgFlag;
             _logoFlag = nextLogoFlag;
-            _backgroundEntries = nextBgEntries;
-            _logoEntries = nextLogoEntries;
+            _backgroundUrl = nextBgUrl;
+            _logoUrl = nextLogoUrl;
             _isInitialized = true;
         }
 
         return 0;
     }
 
-    private static PluginDisposableMemory<LauncherPathEntry> AllocateSinglePathEntry(string? url)
+    private static void ExportSinglePathEntry(
+        string? url,
+        out nint handle,
+        out int count,
+        out bool isDisposable,
+        out bool isAllocated)
     {
         if (string.IsNullOrWhiteSpace(url))
         {
-            return PluginDisposableMemory<LauncherPathEntry>.Empty;
+            handle = nint.Zero;
+            count = 0;
+            isDisposable = false;
+            isAllocated = false;
+            return;
         }
 
         PluginDisposableMemory<LauncherPathEntry> memory =
-            PluginDisposableMemory<LauncherPathEntry>.Alloc(1, isZeroed: true, isDisposable: false);
+            PluginDisposableMemory<LauncherPathEntry>.Alloc(1, isZeroed: true, isDisposable: true);
         try
         {
             memory[0].Write(url.AsSpan(), Span<byte>.Empty);
-            return memory;
+            ExportMemory(memory, out handle, out count, out isDisposable, out isAllocated);
         }
         catch
         {
@@ -297,8 +297,8 @@ internal partial class PgrLauncherApiMedia : LauncherApiMediaBase, IDisposable
         _isInitialized = false;
         _backgroundFlag = LauncherBackgroundFlag.None;
         _logoFlag = LauncherBackgroundFlag.None;
-        FreeDisposableMemory(ref _backgroundEntries);
-        FreeDisposableMemory(ref _logoEntries);
+        _backgroundUrl = null;
+        _logoUrl = null;
     }
 
     internal static void ExportMemory<T>(

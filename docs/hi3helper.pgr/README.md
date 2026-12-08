@@ -1,6 +1,6 @@
 # Hi3Helper.Plugin.PGR Documentation
 
-**Hi3Helper.Plugin.PGR** (`v0.1.0.0`) adds native support for **Punishing: Gray Raven** (*战双帕弥什*) inside [Collapse Launcher](https://github.com/CollapseLauncher/Collapse) using the **Plugin Standard API `0.1.7.0`** (`Hi3Helper.Plugin.Core` `0.1.7`) compiled as a `.NET 11` `win-x64` NativeAOT binary (`PGR.dll`).
+**Hi3Helper.Plugin.PGR** (`v0.2.0.0`) adds native support for **Punishing: Gray Raven** (*战双帕弥什*) inside [Collapse Launcher](https://github.com/CollapseLauncher/Collapse) using the **Plugin Standard API `0.1.7.0`** (`Hi3Helper.Plugin.Core` `0.1.7`) compiled as a `.NET 11` `win-x64` NativeAOT binary (`PGR.dll`).
 
 > [!NOTE]
 > The plugin ships with `ReleaseChannel` set to `OpenBeta`, supports **Global (`G143`)** and **CN Official (`G148`)** out of the box, and self-updates from [GitHub Releases](https://github.com/eneshalat/Hi3Helper.Plugin.PGR/releases/latest) over strict system TLS validation.

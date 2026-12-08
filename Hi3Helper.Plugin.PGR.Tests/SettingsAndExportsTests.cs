@@ -540,7 +540,7 @@ public sealed class SettingsAndExportsTests : IDisposable
             Assert.True(versionDelegate != null);
             // Hi3Helper.Plugin.Core 0.1.7 SharedStatic..cctor leaves GetUnknownPointerDelegate unrooted under JIT GC;
             // unmanaged invocation of GetPluginVersion is verified against the NativeAOT DLL in NativeAotExportVerificationTests.
-            Assert.Equal(new Version(0, 1, 0, 0), typeof(PgrPlugin).Assembly.GetName().Version);
+            Assert.Equal(new Version(0, 2, 0, 0), typeof(PgrPlugin).Assembly.GetName().Version);
             Assert.Equal(new GameVersion(0, 1, 7, 0), SharedStatic.LibraryStandardVersion);
         }
     }
@@ -623,8 +623,11 @@ public sealed class SettingsAndExportsTests : IDisposable
         typedMedia1.GetBackgroundEntries(out nint bgHandle, out int bgCount, out bool bgDisposable, out bool bgAllocated);
         Assert.NotEqual(nint.Zero, bgHandle);
         Assert.Equal(1, bgCount);
-        Assert.False(bgDisposable);
+        Assert.True(bgDisposable);
         Assert.True(bgAllocated);
+        var bgMarshal = new PluginDisposableMemoryMarshal(bgHandle, bgCount, bgDisposable);
+        PluginDisposableMemory<LauncherPathEntry> bgMem = bgMarshal.ToManagedSpan<LauncherPathEntry>();
+        PgrLauncherApiMedia.FreeDisposableMemory(ref bgMem);
 
         // Simulate PluginLauncherApiWrapper.Dispose() freeing media directly while preset stays active.
         media1.Free();
@@ -782,15 +785,23 @@ public sealed class SettingsAndExportsTests : IDisposable
         long installSize = await installer.GetGameSizeInternalAsync(GameInstallerKind.Install, CancellationToken.None);
         Assert.Equal(2048L, installSize);
 
-        media.GetBackgroundEntries(out nint bgHandle, out int bgCount, out _, out bool bgAllocated);
+        media.GetBackgroundEntries(out nint bgHandle, out int bgCount, out bool bgDisposable, out bool bgAllocated);
         Assert.True(bgAllocated);
+        Assert.True(bgDisposable);
         Assert.NotEqual(nint.Zero, bgHandle);
         Assert.Equal(1, bgCount);
+        var bgMarshal = new PluginDisposableMemoryMarshal(bgHandle, bgCount, bgDisposable);
+        PluginDisposableMemory<LauncherPathEntry> bgMem = bgMarshal.ToManagedSpan<LauncherPathEntry>();
+        PgrLauncherApiMedia.FreeDisposableMemory(ref bgMem);
 
-        news.GetNewsEntries(out nint newsHandle, out int newsCount, out _, out bool newsAllocated);
+        news.GetNewsEntries(out nint newsHandle, out int newsCount, out bool newsDisposable, out bool newsAllocated);
         Assert.True(newsAllocated);
+        Assert.True(newsDisposable);
         Assert.NotEqual(nint.Zero, newsHandle);
         Assert.Equal(1, newsCount);
+        var newsMarshal = new PluginDisposableMemoryMarshal(newsHandle, newsCount, newsDisposable);
+        PluginDisposableMemory<LauncherNewsEntry> newsMem = newsMarshal.ToManagedSpan<LauncherNewsEntry>();
+        PgrLauncherApiMedia.FreeDisposableMemory(ref newsMem);
 
         // Verify PgrPluginSelfUpdate also revives with a fresh non-disposed HttpClient after Free().
         using var selfUpdate = new TestableSelfUpdate(store);

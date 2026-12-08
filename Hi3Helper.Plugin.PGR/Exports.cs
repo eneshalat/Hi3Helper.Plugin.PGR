@@ -11,7 +11,7 @@ namespace Hi3Helper.Plugin.PGR;
 public partial class Exports : SharedStaticV1Ext<Exports>
 {
     static Exports() =>
-        Load<PgrPlugin>(!RuntimeFeature.IsDynamicCodeCompiled ? new GameVersion(0, 1, 0, 0) : default);
+        Load<PgrPlugin>(!RuntimeFeature.IsDynamicCodeCompiled ? new GameVersion(0, 2, 0, 0) : default);
 
     [UnmanagedCallersOnly(EntryPoint = "TryGetApiExport", CallConvs = [typeof(CallConvCdecl)])]
     public static unsafe int TryGetApiExport(char* exportName, void** delegateP) =>

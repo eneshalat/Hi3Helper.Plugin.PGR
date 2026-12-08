@@ -23,9 +23,12 @@ internal partial class PgrLauncherApiNews : LauncherApiNewsBase, IDisposable
     private bool _isInitialized;
     private bool _disposed;
     private long _disposeEpoch;
-    private PluginDisposableMemory<LauncherNewsEntry> _newsEntries = PluginDisposableMemory<LauncherNewsEntry>.Empty;
-    private PluginDisposableMemory<LauncherCarouselEntry> _carouselEntries = PluginDisposableMemory<LauncherCarouselEntry>.Empty;
-    private PluginDisposableMemory<LauncherSocialMediaEntry> _socialMediaEntries = PluginDisposableMemory<LauncherSocialMediaEntry>.Empty;
+    private NewsItemData[] _newsItems = [];
+    private CarouselItemData[] _carouselItems = [];
+    private SocialMediaItemData[] _socialMediaItems = [];
+
+    private delegate void EntryPopulator<TItem, TEntry>(Span<TEntry> span, TItem[] items)
+        where TEntry : unmanaged;
 
     public PgrLauncherApiNews(
         PgrRegionDefinition region,
@@ -101,26 +104,93 @@ internal partial class PgrLauncherApiNews : LauncherApiNewsBase, IDisposable
 
     public override void GetNewsEntries(out nint handle, out int count, out bool isDisposable, out bool isAllocated)
     {
+        NewsItemData[] items;
         using (ThisInstanceLock.EnterScope())
         {
-            PgrLauncherApiMedia.ExportMemory(_newsEntries, out handle, out count, out isDisposable, out isAllocated);
+            items = _newsItems;
         }
+
+        ExportEntries<NewsItemData, LauncherNewsEntry>(
+            items,
+            static (span, source) =>
+            {
+                for (int i = 0; i < source.Length; i++)
+                {
+                    NewsItemData item = source[i];
+                    span[i].Write(item.Title, item.Description, item.Url, item.PostDate, item.Type);
+                }
+            },
+            out handle,
+            out count,
+            out isDisposable,
+            out isAllocated);
     }
 
     public override void GetCarouselEntries(out nint handle, out int count, out bool isDisposable, out bool isAllocated)
     {
+        CarouselItemData[] items;
         using (ThisInstanceLock.EnterScope())
         {
-            PgrLauncherApiMedia.ExportMemory(_carouselEntries, out handle, out count, out isDisposable, out isAllocated);
+            items = _carouselItems;
         }
+
+        ExportEntries<CarouselItemData, LauncherCarouselEntry>(
+            items,
+            static (span, source) =>
+            {
+                for (int i = 0; i < source.Length; i++)
+                {
+                    CarouselItemData item = source[i];
+                    span[i].Write(item.Description, item.ImageUrl, item.ClickUrl);
+                }
+            },
+            out handle,
+            out count,
+            out isDisposable,
+            out isAllocated);
     }
 
     public override void GetSocialMediaEntries(out nint handle, out int count, out bool isDisposable, out bool isAllocated)
     {
+        SocialMediaItemData[] items;
         using (ThisInstanceLock.EnterScope())
         {
-            PgrLauncherApiMedia.ExportMemory(_socialMediaEntries, out handle, out count, out isDisposable, out isAllocated);
+            items = _socialMediaItems;
         }
+
+        ExportEntries<SocialMediaItemData, LauncherSocialMediaEntry>(
+            items,
+            static (span, source) =>
+            {
+                for (int i = 0; i < source.Length; i++)
+                {
+                    SocialMediaItemData item = source[i];
+                    if (item.IconUrl is not null)
+                    {
+                        span[i].WriteIcon(item.IconUrl);
+                    }
+
+                    span[i].WriteDescription(item.Name);
+                    if (item.ClickUrl is not null)
+                    {
+                        span[i].WriteClickUrl(item.ClickUrl);
+                    }
+
+                    if (item.QrUrl is not null)
+                    {
+                        span[i].WriteQrImage(item.QrUrl);
+                    }
+
+                    if (item.QrDesc is not null)
+                    {
+                        span[i].WriteQrImageDescription(item.QrDesc);
+                    }
+                }
+            },
+            out handle,
+            out count,
+            out isDisposable,
+            out isAllocated);
     }
 
     public override void Free() => Dispose();
@@ -170,6 +240,10 @@ internal partial class PgrLauncherApiNews : LauncherApiNewsBase, IDisposable
         KuroInformationResponse? info = await infoTask.ConfigureAwait(false);
         KuroSocialMediaResponse? social = await socialTask.ConfigureAwait(false);
 
+        NewsItemData[] nextNews = CollectNewsItems(info?.Guidance);
+        CarouselItemData[] nextCarousel = CollectCarouselItems(info?.Slideshow);
+        SocialMediaItemData[] nextSocial = CollectSocialMediaItems(social, _region.SocialLinks);
+
         using (ThisInstanceLock.EnterScope())
         {
             if (_disposeEpoch != epoch)
@@ -177,70 +251,39 @@ internal partial class PgrLauncherApiNews : LauncherApiNewsBase, IDisposable
                 throw new ObjectDisposedException(GetType().FullName);
             }
 
-            PluginDisposableMemory<LauncherNewsEntry> nextNews = AllocateNewsEntries(info?.Guidance);
-            PluginDisposableMemory<LauncherCarouselEntry> nextCarousel;
-            PluginDisposableMemory<LauncherSocialMediaEntry> nextSocial;
-
-            try
-            {
-                nextCarousel = AllocateCarouselEntries(info?.Slideshow);
-            }
-            catch
-            {
-                PgrLauncherApiMedia.FreeDisposableMemory(ref nextNews);
-                throw;
-            }
-
-            try
-            {
-                nextSocial = AllocateSocialMediaEntries(social, _region.SocialLinks);
-            }
-            catch
-            {
-                PgrLauncherApiMedia.FreeDisposableMemory(ref nextNews);
-                PgrLauncherApiMedia.FreeDisposableMemory(ref nextCarousel);
-                throw;
-            }
-
-            FreeAllEntriesUnlocked();
-
-            _newsEntries = nextNews;
-            _carouselEntries = nextCarousel;
-            _socialMediaEntries = nextSocial;
+            _newsItems = nextNews;
+            _carouselItems = nextCarousel;
+            _socialMediaItems = nextSocial;
             _isInitialized = true;
         }
 
         return 0;
     }
 
-    private static PluginDisposableMemory<LauncherNewsEntry> AllocateNewsEntries(KuroGuidanceInfo? guidance)
+    private static void ExportEntries<TItem, TEntry>(
+        TItem[] items,
+        EntryPopulator<TItem, TEntry> populate,
+        out nint handle,
+        out int count,
+        out bool isDisposable,
+        out bool isAllocated)
+        where TEntry : unmanaged, IDisposable
     {
-        if (guidance is null)
+        if (items.Length == 0)
         {
-            return PluginDisposableMemory<LauncherNewsEntry>.Empty;
+            handle = nint.Zero;
+            count = 0;
+            isDisposable = false;
+            isAllocated = false;
+            return;
         }
 
-        var collected = new List<(string Title, string Description, string Url, string PostDate, LauncherNewsEntryType Type)>();
-        AppendGuidanceSection(collected, guidance.Activity, LauncherNewsEntryType.Event);
-        AppendGuidanceSection(collected, guidance.Notice, LauncherNewsEntryType.Notice);
-        AppendGuidanceSection(collected, guidance.News, LauncherNewsEntryType.Info);
-
-        if (collected.Count == 0)
-        {
-            return PluginDisposableMemory<LauncherNewsEntry>.Empty;
-        }
-
-        PluginDisposableMemory<LauncherNewsEntry> memory =
-            PluginDisposableMemory<LauncherNewsEntry>.Alloc(collected.Count, isZeroed: true, isDisposable: false);
+        PluginDisposableMemory<TEntry> memory =
+            PluginDisposableMemory<TEntry>.Alloc(items.Length, isZeroed: true, isDisposable: true);
         try
         {
-            for (int i = 0; i < collected.Count; i++)
-            {
-                (string title, string description, string url, string postDate, LauncherNewsEntryType type) = collected[i];
-                memory[i].Write(title, description, url, postDate, type);
-            }
-
-            return memory;
+            populate(memory.AsSpan(0), items);
+            PgrLauncherApiMedia.ExportMemory(memory, out handle, out count, out isDisposable, out isAllocated);
         }
         catch
         {
@@ -249,8 +292,23 @@ internal partial class PgrLauncherApiNews : LauncherApiNewsBase, IDisposable
         }
     }
 
+    private static NewsItemData[] CollectNewsItems(KuroGuidanceInfo? guidance)
+    {
+        if (guidance is null)
+        {
+            return [];
+        }
+
+        var collected = new List<NewsItemData>();
+        AppendGuidanceSection(collected, guidance.Activity, LauncherNewsEntryType.Event);
+        AppendGuidanceSection(collected, guidance.Notice, LauncherNewsEntryType.Notice);
+        AppendGuidanceSection(collected, guidance.News, LauncherNewsEntryType.Info);
+
+        return collected.Count == 0 ? [] : [.. collected];
+    }
+
     private static void AppendGuidanceSection(
-        List<(string Title, string Description, string Url, string PostDate, LauncherNewsEntryType Type)> destination,
+        List<NewsItemData> destination,
         KuroGuidanceSection? section,
         LauncherNewsEntryType entryType)
     {
@@ -276,18 +334,18 @@ internal partial class PgrLauncherApiNews : LauncherApiNewsBase, IDisposable
 
             string postDate = item.Time?.Trim() ?? string.Empty;
             string description = title.Length > 0 ? title : sectionDescription;
-            destination.Add((title, description, url, postDate, entryType));
+            destination.Add(new NewsItemData(title, description, url, postDate, entryType));
         }
     }
 
-    private static PluginDisposableMemory<LauncherCarouselEntry> AllocateCarouselEntries(KuroSlideshowItem[]? slideshow)
+    private static CarouselItemData[] CollectCarouselItems(KuroSlideshowItem[]? slideshow)
     {
         if (slideshow is null || slideshow.Length == 0)
         {
-            return PluginDisposableMemory<LauncherCarouselEntry>.Empty;
+            return [];
         }
 
-        var collected = new List<(string Description, string ImageUrl, string ClickUrl)>(slideshow.Length);
+        var collected = new List<CarouselItemData>(slideshow.Length);
         foreach (KuroSlideshowItem? item in slideshow)
         {
             if (item is null || string.IsNullOrWhiteSpace(item.Url))
@@ -298,40 +356,19 @@ internal partial class PgrLauncherApiNews : LauncherApiNewsBase, IDisposable
             string description = item.CarouselNotes?.Trim() ?? string.Empty;
             string imageUrl = item.Url.Trim();
             string clickUrl = item.JumpUrl?.Trim() ?? string.Empty;
-            collected.Add((description, imageUrl, clickUrl));
+            collected.Add(new CarouselItemData(description, imageUrl, clickUrl));
         }
 
-        if (collected.Count == 0)
-        {
-            return PluginDisposableMemory<LauncherCarouselEntry>.Empty;
-        }
-
-        PluginDisposableMemory<LauncherCarouselEntry> memory =
-            PluginDisposableMemory<LauncherCarouselEntry>.Alloc(collected.Count, isZeroed: true, isDisposable: false);
-        try
-        {
-            for (int i = 0; i < collected.Count; i++)
-            {
-                (string description, string imageUrl, string clickUrl) = collected[i];
-                memory[i].Write(description, imageUrl, clickUrl);
-            }
-
-            return memory;
-        }
-        catch
-        {
-            PgrLauncherApiMedia.FreeDisposableMemory(ref memory);
-            throw;
-        }
+        return collected.Count == 0 ? [] : [.. collected];
     }
 
-    private static PluginDisposableMemory<LauncherSocialMediaEntry> AllocateSocialMediaEntries(
+    private static SocialMediaItemData[] CollectSocialMediaItems(
         KuroSocialMediaResponse? socialResponse,
         (string Name, string Url)[] fallbackSocialLinks)
     {
         if (socialResponse?.Data is { Length: > 0 } apiItems)
         {
-            var apiCollected = new List<(string IconUrl, string Name, string? ClickUrl, string? QrUrl, string? QrDesc)>(apiItems.Length);
+            var apiCollected = new List<SocialMediaItemData>(apiItems.Length);
             foreach (KuroSocialMediaItem? item in apiItems)
             {
                 if (item is null || string.IsNullOrWhiteSpace(item.Icon))
@@ -348,52 +385,21 @@ internal partial class PgrLauncherApiNews : LauncherApiNewsBase, IDisposable
 
                 string name = item.Name?.Trim() ?? string.Empty;
                 string? qrDesc = string.IsNullOrWhiteSpace(item.QrCode?.QrCodeExplain) ? null : item.QrCode.QrCodeExplain.Trim();
-                apiCollected.Add((item.Icon.Trim(), name, clickUrl, qrUrl, qrDesc));
+                apiCollected.Add(new SocialMediaItemData(item.Icon.Trim(), name, clickUrl, qrUrl, qrDesc));
             }
 
             if (apiCollected.Count > 0)
             {
-                PluginDisposableMemory<LauncherSocialMediaEntry> apiMemory =
-                    PluginDisposableMemory<LauncherSocialMediaEntry>.Alloc(apiCollected.Count, isZeroed: true, isDisposable: false);
-                try
-                {
-                    for (int i = 0; i < apiCollected.Count; i++)
-                    {
-                        (string iconUrl, string name, string? clickUrl, string? qrUrl, string? qrDesc) = apiCollected[i];
-                        apiMemory[i].WriteIcon(iconUrl);
-                        apiMemory[i].WriteDescription(name);
-                        if (clickUrl is not null)
-                        {
-                            apiMemory[i].WriteClickUrl(clickUrl);
-                        }
-
-                        if (qrUrl is not null)
-                        {
-                            apiMemory[i].WriteQrImage(qrUrl);
-                        }
-
-                        if (qrDesc is not null)
-                        {
-                            apiMemory[i].WriteQrImageDescription(qrDesc);
-                        }
-                    }
-
-                    return apiMemory;
-                }
-                catch
-                {
-                    PgrLauncherApiMedia.FreeDisposableMemory(ref apiMemory);
-                    throw;
-                }
+                return [.. apiCollected];
             }
         }
 
         if (fallbackSocialLinks.Length == 0)
         {
-            return PluginDisposableMemory<LauncherSocialMediaEntry>.Empty;
+            return [];
         }
 
-        var collected = new List<(string Name, string Url)>(fallbackSocialLinks.Length);
+        var collected = new List<SocialMediaItemData>(fallbackSocialLinks.Length);
         foreach ((string name, string url) in fallbackSocialLinks)
         {
             if (string.IsNullOrWhiteSpace(name) || string.IsNullOrWhiteSpace(url))
@@ -401,32 +407,10 @@ internal partial class PgrLauncherApiNews : LauncherApiNewsBase, IDisposable
                 continue;
             }
 
-            collected.Add((name.Trim(), url.Trim()));
+            collected.Add(new SocialMediaItemData(null, name.Trim(), url.Trim(), null, null));
         }
 
-        if (collected.Count == 0)
-        {
-            return PluginDisposableMemory<LauncherSocialMediaEntry>.Empty;
-        }
-
-        PluginDisposableMemory<LauncherSocialMediaEntry> memory =
-            PluginDisposableMemory<LauncherSocialMediaEntry>.Alloc(collected.Count, isZeroed: true, isDisposable: false);
-        try
-        {
-            for (int i = 0; i < collected.Count; i++)
-            {
-                (string name, string url) = collected[i];
-                memory[i].WriteDescription(name);
-                memory[i].WriteClickUrl(url);
-            }
-
-            return memory;
-        }
-        catch
-        {
-            PgrLauncherApiMedia.FreeDisposableMemory(ref memory);
-            throw;
-        }
+        return collected.Count == 0 ? [] : [.. collected];
     }
 
     private HttpClient GetLiveHttpClient()
@@ -454,13 +438,27 @@ internal partial class PgrLauncherApiNews : LauncherApiNewsBase, IDisposable
     private void ResetStateUnlocked()
     {
         _isInitialized = false;
-        FreeAllEntriesUnlocked();
+        _newsItems = [];
+        _carouselItems = [];
+        _socialMediaItems = [];
     }
 
-    private void FreeAllEntriesUnlocked()
-    {
-        PgrLauncherApiMedia.FreeDisposableMemory(ref _newsEntries);
-        PgrLauncherApiMedia.FreeDisposableMemory(ref _carouselEntries);
-        PgrLauncherApiMedia.FreeDisposableMemory(ref _socialMediaEntries);
-    }
+    private readonly record struct NewsItemData(
+        string Title,
+        string Description,
+        string Url,
+        string PostDate,
+        LauncherNewsEntryType Type);
+
+    private readonly record struct CarouselItemData(
+        string Description,
+        string ImageUrl,
+        string ClickUrl);
+
+    private readonly record struct SocialMediaItemData(
+        string? IconUrl,
+        string Name,
+        string? ClickUrl,
+        string? QrUrl,
+        string? QrDesc);
 }

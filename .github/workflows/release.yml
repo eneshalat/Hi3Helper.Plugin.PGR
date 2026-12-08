@@ -1,0 +1,116 @@
+name: Release Plugin
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing tag name to build and release'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+
+      - name: Setup .NET 11 SDK
+        uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '11.0.x'
+
+      - name: Restore and run unit tests
+        shell: pwsh
+        run: dotnet test Hi3Helper.Plugin.PGR.sln -c Release
+
+      - name: Publish NativeAOT PGR.dll
+        shell: pwsh
+        run: dotnet publish Hi3Helper.Plugin.PGR/Hi3Helper.Plugin.PGR.csproj -c Release -r win-x64 /p:PublishProfile=ReleasePublish-O1 -o ./publish/Release
+
+      - name: Verify NativeAOT exports
+        shell: pwsh
+        env:
+          PGR_REQUIRE_AOT_DLL: "1"
+        run: dotnet test Hi3Helper.Plugin.PGR.sln -c Release --no-build --filter FullyQualifiedName~NativeAotExportVerificationTests
+
+      - name: Package plugin with Indexer
+        shell: pwsh
+        run: ./scripts/package-plugin.ps1 -PublishProfile ReleasePublish-O1 -OutputDir ./dist
+
+      - name: Upload packaged plugin artifacts
+        uses: actions/upload-artifact@v6
+        with:
+          name: pgr-plugin-win-x64
+          path: |
+            dist/PGR.dll
+            dist/manifest.json
+            dist/*.pdb
+            dist/*.zip
+          if-no-files-found: error
+
+      - name: Create GitHub Release with CI artifacts
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = if ($env:EVENT_NAME -eq 'workflow_dispatch') { $env:INPUT_TAG } else { $env:REF_NAME }
+          if ([string]::IsNullOrWhiteSpace($tag)) {
+            throw "Release tag name could not be determined."
+          }
+
+          $assets = @(
+            (Get-Item "dist/PGR.dll").FullName,
+            (Get-Item "dist/manifest.json").FullName
+          )
+          $assets += @(Get-ChildItem -Path "dist" -Filter "*.pdb" -File | ForEach-Object { $_.FullName })
+          $assets += @(Get-ChildItem -Path "dist" -Filter "*.zip" -File | ForEach-Object { $_.FullName })
+
+          if ($assets.Count -eq 0) {
+            throw "No release assets found in ./dist."
+          }
+
+          $tagMessage = (git for-each-ref "refs/tags/$tag" --format="%(contents)" | Out-String).Trim()
+          $notesArgs = @()
+          $notesFile = Join-Path $env:RUNNER_TEMP "release-notes.md"
+          if (-not [string]::IsNullOrWhiteSpace($tagMessage)) {
+            Set-Content -Path $notesFile -Value $tagMessage -Encoding UTF8
+            $notesArgs = @("--notes-file", $notesFile)
+          } else {
+            $notesArgs = @("--generate-notes")
+          }
+
+          $isPrerelease = $tag -match '-'
+          $releaseExists = $false
+          & gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            $releaseExists = $true
+          }
+
+          if ($releaseExists) {
+            & gh release upload $tag @assets --clobber
+            if ($LASTEXITCODE -ne 0) { throw "gh release upload failed." }
+            & gh release edit $tag --title "Release $tag" @notesArgs
+            if ($LASTEXITCODE -ne 0) { throw "gh release edit failed." }
+          } else {
+            $createArgs = @($tag) + $assets + @("--title", "Release $tag") + $notesArgs
+            if ($isPrerelease) {
+              $createArgs += "--prerelease"
+            }
+            & gh release create @createArgs
+            if ($LASTEXITCODE -ne 0) { throw "gh release create failed." }
+          }

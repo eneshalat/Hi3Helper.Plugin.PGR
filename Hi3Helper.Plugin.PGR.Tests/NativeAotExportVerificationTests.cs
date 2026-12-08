@@ -107,7 +107,7 @@ public sealed class NativeAotExportVerificationTests
         var getPluginVersion = (delegate* unmanaged[Cdecl]<GameVersion*>)resolved["GetPluginVersion"];
         GameVersion* pluginVersionPtr = getPluginVersion();
         Assert.True(pluginVersionPtr != null);
-        Assert.Equal(new GameVersion(0, 1, 0, 0), *pluginVersionPtr);
+        Assert.Equal(new GameVersion(0, 2, 0, 0), *pluginVersionPtr);
 
         var getPlugin = (delegate* unmanaged[Cdecl]<nint>)resolved["GetPlugin"];
         nint pluginUnknown = getPlugin();

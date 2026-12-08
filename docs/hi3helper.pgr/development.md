@@ -44,7 +44,7 @@ dotnet test Hi3Helper.Plugin.PGR.sln -c Release --no-build --filter FullyQualifi
 
 ### About `NativeAotExportVerificationTests`
 
-When `PGR_REQUIRE_AOT_DLL=1` is set (and `./publish/Release/PGR.dll` exists), [NativeAotExportVerificationTests.cs](../../Hi3Helper.Plugin.PGR.Tests/NativeAotExportVerificationTests.cs) loads the compiled native DLL via `NativeLibrary.Load`, resolves `TryGetApiExport` and all 23 Core V1 + extension exports, invokes `GetPluginStandardVersion` (`0.1.7.0`), `GetPluginVersion` (`0.1.0.0`), `GetPlugin`, and `FreePlugin`, and executes a live COM `IGameManager.SaveConfig()` / `LoadConfig()` source-generated JSON round-trip.
+When `PGR_REQUIRE_AOT_DLL=1` is set (and `./publish/Release/PGR.dll` exists), [NativeAotExportVerificationTests.cs](../../Hi3Helper.Plugin.PGR.Tests/NativeAotExportVerificationTests.cs) loads the compiled native DLL via `NativeLibrary.Load`, resolves `TryGetApiExport` and all 23 Core V1 + extension exports, invokes `GetPluginStandardVersion` (`0.1.7.0`), `GetPluginVersion` (`0.2.0.0`), `GetPlugin`, and `FreePlugin`, and executes a live COM `IGameManager.SaveConfig()` / `LoadConfig()` source-generated JSON round-trip.
 
 ## Packaging (`scripts/package-plugin.ps1`)
 

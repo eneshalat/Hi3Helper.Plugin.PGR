@@ -23,7 +23,7 @@
 
 ---
 
-**Hi3Helper.Plugin.PGR** (`v0.1.0.0`) integrates **Punishing: Gray Raven** into Collapse Launcher with full Kuro discovery, resumable downloads, `HDiff` / `krpdiff` delta patching, background preloading, hash-cached integrity repair, live launcher media/news/QR feeds, and ACE-safe process management — compiled with zero reflection to a standalone `win-x64` NativeAOT binary (`PGR.dll`).
+**Hi3Helper.Plugin.PGR** (`v0.2.0.0`) integrates **Punishing: Gray Raven** into Collapse Launcher with full Kuro discovery, resumable downloads, `HDiff` / `krpdiff` delta patching, background preloading, hash-cached integrity repair, live launcher media/news/QR feeds, and ACE-safe process management — compiled with zero reflection to a standalone `win-x64` NativeAOT binary (`PGR.dll`).
 
 > [!NOTE]
 > Presets advertise `ReleaseChannel = OpenBeta` and target **Collapse Launcher `1.83.14+`** (via Plugin Standard `0.1.7.0` / `Hi3Helper.Plugin.Core` `0.1.7`). Built-in self-updates pull from [GitHub Releases](https://github.com/eneshalat/Hi3Helper.Plugin.PGR/releases/latest) over strict system TLS validation.

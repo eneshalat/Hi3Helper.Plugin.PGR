@@ -2,7 +2,7 @@
 
   <PropertyGroup>
     <TargetFramework>net11.0</TargetFramework>
-    <Version>0.1.0.0</Version>
+    <Version>0.2.0.0</Version>
     <AssemblyName>PGR</AssemblyName>
     <RootNamespace>Hi3Helper.Plugin.PGR</RootNamespace>
     <ProductName>Punishing: Gray Raven Plugin</ProductName>

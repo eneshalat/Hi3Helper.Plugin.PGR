@@ -392,21 +392,27 @@ public sealed class GameManagerAndMediaNewsTests : IDisposable
         Assert.True(bgAllocated);
         Assert.NotEqual(nint.Zero, bgHandle);
         Assert.Equal(1, bgCount);
-        Assert.False(bgDisposable);
+        Assert.True(bgDisposable);
 
         var bgMarshal = new PluginDisposableMemoryMarshal(bgHandle, bgCount, bgDisposable);
         using PluginDisposableMemory<LauncherPathEntry> bgSpan = bgMarshal.ToManagedSpan<LauncherPathEntry>();
-        Assert.Equal("https://cdn.example.com/bg.mp4", bgSpan[0].Path);
+        using (LauncherPathEntry bgEntry = bgSpan[0])
+        {
+            Assert.Equal("https://cdn.example.com/bg.mp4", bgEntry.Path);
+        }
 
         media.GetLogoOverlayEntries(out nint logoHandle, out int logoCount, out bool logoDisposable, out bool logoAllocated);
         Assert.True(logoAllocated);
         Assert.NotEqual(nint.Zero, logoHandle);
         Assert.Equal(1, logoCount);
-        Assert.False(logoDisposable);
+        Assert.True(logoDisposable);
 
         var logoMarshal = new PluginDisposableMemoryMarshal(logoHandle, logoCount, logoDisposable);
         using PluginDisposableMemory<LauncherPathEntry> logoSpan = logoMarshal.ToManagedSpan<LauncherPathEntry>();
-        Assert.Equal("https://cdn.example.com/slogan.png", logoSpan[0].Path);
+        using (LauncherPathEntry logoEntry = logoSpan[0])
+        {
+            Assert.Equal("https://cdn.example.com/slogan.png", logoEntry.Path);
+        }
 
         // InvalidateCache and Free/Dispose should release allocations cleanly and return empty handles afterwards
         media.InvalidateCache();
@@ -454,9 +460,13 @@ public sealed class GameManagerAndMediaNewsTests : IDisposable
 
         media.GetBackgroundEntries(out nint bgHandle, out int bgCount, out bool bgDisposable, out bool bgAllocated);
         Assert.True(bgAllocated);
+        Assert.True(bgDisposable);
         var bgMarshal = new PluginDisposableMemoryMarshal(bgHandle, bgCount, bgDisposable);
         using PluginDisposableMemory<LauncherPathEntry> bgSpan = bgMarshal.ToManagedSpan<LauncherPathEntry>();
-        Assert.Equal("https://cdn.example.com/fallback.png", bgSpan[0].Path);
+        using (LauncherPathEntry bgEntry = bgSpan[0])
+        {
+            Assert.Equal("https://cdn.example.com/fallback.png", bgEntry.Path);
+        }
 
         media.GetLogoOverlayEntries(out nint logoHandle, out int logoCount, out bool logoDisposable, out bool logoAllocated);
         Assert.Equal(nint.Zero, logoHandle);
@@ -525,34 +535,59 @@ public sealed class GameManagerAndMediaNewsTests : IDisposable
         news.GetNewsEntries(out nint newsHandle, out int newsCount, out bool newsDisposable, out bool newsAllocated);
         Assert.True(newsAllocated);
         Assert.Equal(3, newsCount);
-        Assert.False(newsDisposable);
+        Assert.True(newsDisposable);
         var newsMarshal = new PluginDisposableMemoryMarshal(newsHandle, newsCount, newsDisposable);
         using PluginDisposableMemory<LauncherNewsEntry> newsSpan = newsMarshal.ToManagedSpan<LauncherNewsEntry>();
-        Assert.Equal("Event One", newsSpan[0].Title);
-        Assert.Equal(LauncherNewsEntryType.Event, newsSpan[0].Type);
-        Assert.Equal("Maintenance Notice", newsSpan[1].Title);
-        Assert.Equal(LauncherNewsEntryType.Notice, newsSpan[1].Type);
-        Assert.Equal("Patch Notes", newsSpan[2].Title);
-        Assert.Equal(LauncherNewsEntryType.Info, newsSpan[2].Type);
+        using (LauncherNewsEntry e0 = newsSpan[0])
+        {
+            Assert.Equal("Event One", e0.Title);
+            Assert.Equal(LauncherNewsEntryType.Event, e0.Type);
+        }
+
+        using (LauncherNewsEntry e1 = newsSpan[1])
+        {
+            Assert.Equal("Maintenance Notice", e1.Title);
+            Assert.Equal(LauncherNewsEntryType.Notice, e1.Type);
+        }
+
+        using (LauncherNewsEntry e2 = newsSpan[2])
+        {
+            Assert.Equal("Patch Notes", e2.Title);
+            Assert.Equal(LauncherNewsEntryType.Info, e2.Type);
+        }
 
         news.GetCarouselEntries(out nint carHandle, out int carCount, out bool carDisposable, out bool carAllocated);
         Assert.True(carAllocated);
         Assert.Equal(2, carCount);
+        Assert.True(carDisposable);
         var carMarshal = new PluginDisposableMemoryMarshal(carHandle, carCount, carDisposable);
         using PluginDisposableMemory<LauncherCarouselEntry> carSpan = carMarshal.ToManagedSpan<LauncherCarouselEntry>();
-        Assert.Equal("Banner 1", carSpan[0].Description);
-        Assert.Equal("https://cdn.example.com/slide1.png", carSpan[0].ImageUrl);
-        Assert.Equal("https://example.com/s1", carSpan[0].ClickUrl);
+        using (LauncherCarouselEntry c0 = carSpan[0])
+        {
+            Assert.Equal("Banner 1", c0.Description);
+            Assert.Equal("https://cdn.example.com/slide1.png", c0.ImageUrl);
+            Assert.Equal("https://example.com/s1", c0.ClickUrl);
+        }
+
+        carSpan[1].Dispose();
 
         news.GetSocialMediaEntries(out nint socHandle, out int socCount, out bool socDisposable, out bool socAllocated);
         Assert.True(socAllocated);
         Assert.Equal(2, socCount);
+        Assert.True(socDisposable);
         var socMarshal = new PluginDisposableMemoryMarshal(socHandle, socCount, socDisposable);
         using PluginDisposableMemory<LauncherSocialMediaEntry> socSpan = socMarshal.ToManagedSpan<LauncherSocialMediaEntry>();
-        Assert.Equal("Official Website", socSpan[0].Description);
-        Assert.Equal("https://pgr.kurogame.net/", socSpan[0].ClickUrl);
-        Assert.Equal("Discord", socSpan[1].Description);
-        Assert.Equal("https://discord.com/invite/pgr", socSpan[1].ClickUrl);
+        using (LauncherSocialMediaEntry s0 = socSpan[0])
+        {
+            Assert.Equal("Official Website", s0.Description);
+            Assert.Equal("https://pgr.kurogame.net/", s0.ClickUrl);
+        }
+
+        using (LauncherSocialMediaEntry s1 = socSpan[1])
+        {
+            Assert.Equal("Discord", s1.Description);
+            Assert.Equal("https://discord.com/invite/pgr", s1.ClickUrl);
+        }
 
         news.InvalidateCache();
         news.GetNewsEntries(out nint afterH, out int afterC, out bool afterD, out bool afterA);
@@ -581,7 +616,9 @@ public sealed class GameManagerAndMediaNewsTests : IDisposable
 
         news404.GetSocialMediaEntries(out nint s404H, out int s404C, out bool s404D, out bool s404A);
         Assert.True(s404A);
+        Assert.True(s404D);
         Assert.Equal(2, s404C);
+        FreeExportedSpan<LauncherSocialMediaEntry>(s404H, s404C, s404D);
     }
 
     [Fact]
@@ -621,22 +658,29 @@ public sealed class GameManagerAndMediaNewsTests : IDisposable
 
         news.GetSocialMediaEntries(out nint socHandle, out int socCount, out bool socDisposable, out bool socAllocated);
         Assert.True(socAllocated);
+        Assert.True(socDisposable);
         Assert.Equal(2, socCount);
 
         var socMarshal = new PluginDisposableMemoryMarshal(socHandle, socCount, socDisposable);
         using PluginDisposableMemory<LauncherSocialMediaEntry> socSpan = socMarshal.ToManagedSpan<LauncherSocialMediaEntry>();
 
-        Assert.Equal("https://cdn.example.com/icons/discord.png", socSpan[0].IconPath);
-        Assert.Equal("Discord", socSpan[0].Description);
-        Assert.Equal("https://discord.gg/pgr", socSpan[0].ClickUrl);
-        Assert.True(socSpan[0].Flags.HasFlag(LauncherSocialMediaEntryFlag.IconIsPath));
+        using (LauncherSocialMediaEntry s0 = socSpan[0])
+        {
+            Assert.Equal("https://cdn.example.com/icons/discord.png", s0.IconPath);
+            Assert.Equal("Discord", s0.Description);
+            Assert.Equal("https://discord.gg/pgr", s0.ClickUrl);
+            Assert.True(s0.Flags.HasFlag(LauncherSocialMediaEntryFlag.IconIsPath));
+        }
 
-        Assert.Equal("https://cdn.example.com/icons/wechat.png", socSpan[1].IconPath);
-        Assert.Equal("WeChat", socSpan[1].Description);
-        Assert.Null(socSpan[1].ClickUrl);
-        Assert.Equal("https://cdn.example.com/qr/wechat.png", socSpan[1].QrPath);
-        Assert.Equal("Scan QR", socSpan[1].QrDescription);
-        Assert.True(socSpan[1].Flags.HasFlag(LauncherSocialMediaEntryFlag.QrImageIsPath));
+        using (LauncherSocialMediaEntry s1 = socSpan[1])
+        {
+            Assert.Equal("https://cdn.example.com/icons/wechat.png", s1.IconPath);
+            Assert.Equal("WeChat", s1.Description);
+            Assert.Null(s1.ClickUrl);
+            Assert.Equal("https://cdn.example.com/qr/wechat.png", s1.QrPath);
+            Assert.Equal("Scan QR", s1.QrDescription);
+            Assert.True(s1.Flags.HasFlag(LauncherSocialMediaEntryFlag.QrImageIsPath));
+        }
     }
 
     [Fact]
@@ -722,15 +766,19 @@ public sealed class GameManagerAndMediaNewsTests : IDisposable
             Assert.False(newsSelfOwned.IsInstanceDisposed);
             Assert.NotNull(gmSelfOwned.CachedIndex);
 
-            mediaSelfOwned.GetBackgroundEntries(out nint bgH1, out int bgC1, out _, out bool bgA1);
+            mediaSelfOwned.GetBackgroundEntries(out nint bgH1, out int bgC1, out bool bgD1, out bool bgA1);
             Assert.True(bgA1);
+            Assert.True(bgD1);
             Assert.NotEqual(nint.Zero, bgH1);
             Assert.Equal(1, bgC1);
+            FreeExportedSpan<LauncherPathEntry>(bgH1, bgC1, bgD1);
 
-            newsSelfOwned.GetCarouselEntries(out nint carH1, out int carC1, out _, out bool carA1);
+            newsSelfOwned.GetCarouselEntries(out nint carH1, out int carC1, out bool carD1, out bool carA1);
             Assert.True(carA1);
+            Assert.True(carD1);
             Assert.NotEqual(nint.Zero, carH1);
             Assert.Equal(1, carC1);
+            FreeExportedSpan<LauncherCarouselEntry>(carH1, carC1, carD1);
 
             // Second Free() -> InitAsync() cycle
             gmSelfOwned.Free();
@@ -799,10 +847,12 @@ public sealed class GameManagerAndMediaNewsTests : IDisposable
         Assert.Equal(nint.Zero, bgHandle);
         Assert.Equal(0, bgCount);
         Assert.Equal(0, await media.InitializeAsync(CancellationToken.None));
-        media.GetBackgroundEntries(out nint bgHandle2, out int bgCount2, out _, out bool bgAllocated2);
+        media.GetBackgroundEntries(out nint bgHandle2, out int bgCount2, out bool bgDisp2, out bool bgAllocated2);
         Assert.True(bgAllocated2);
+        Assert.True(bgDisp2);
         Assert.NotEqual(nint.Zero, bgHandle2);
         Assert.Equal(1, bgCount2);
+        FreeExportedSpan<LauncherPathEntry>(bgHandle2, bgCount2, bgDisp2);
 
         var newsGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var newsReached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -831,15 +881,160 @@ public sealed class GameManagerAndMediaNewsTests : IDisposable
         Assert.Equal(nint.Zero, socHandle);
         Assert.Equal(0, socCount);
         Assert.Equal(0, await news.InitializeAsync(CancellationToken.None));
-        news.GetCarouselEntries(out nint carHandle2, out int carCount2, out _, out bool carAllocated2);
-        news.GetSocialMediaEntries(out nint socHandle2, out int socCount2, out _, out bool socAllocated2);
+        news.GetCarouselEntries(out nint carHandle2, out int carCount2, out bool carDisp2, out bool carAllocated2);
+        news.GetSocialMediaEntries(out nint socHandle2, out int socCount2, out bool socDisp2, out bool socAllocated2);
         Assert.True(carAllocated2);
+        Assert.True(carDisp2);
         Assert.NotEqual(nint.Zero, carHandle2);
         Assert.Equal(1, carCount2);
         Assert.True(socAllocated2);
+        Assert.True(socDisp2);
         Assert.NotEqual(nint.Zero, socHandle2);
         Assert.Equal(2, socCount2);
+        FreeExportedSpan<LauncherCarouselEntry>(carHandle2, carCount2, carDisp2);
+        FreeExportedSpan<LauncherSocialMediaEntry>(socHandle2, socCount2, socDisp2);
     }
+
+    [Fact]
+    public async Task MediaAndNews_RepeatedHostStyleConsumption_DoesNotDoubleFree()
+    {
+        await using var server = new MockKuroServer();
+        server.MapJson("/launcher/launcher/50015_TestToken123/G143/index.json", """
+            {
+              "functionCode": {
+                "background": "bg001",
+                "backgroundSwitch": 1
+              }
+            }
+            """);
+        server.MapJson("/launcher/50015_TestToken123/G143/background/bg001/en.json", """
+            {
+              "functionSwitch": 1,
+              "backgroundFile": "https://cdn.example.com/bg.mp4",
+              "backgroundFileType": 2,
+              "slogan": "https://cdn.example.com/slogan.png"
+            }
+            """);
+        server.MapJson("/launcher/50015_TestToken123/G143/information/en.json", """
+            {
+              "guidance": {
+                "news": {
+                  "desc": "News",
+                  "contents": [
+                    { "content": "Patch Notes", "jumpUrl": "https://example.com/nw1", "time": "2026-12-03" }
+                  ]
+                }
+              },
+              "slideshow": [
+                { "url": "https://cdn.example.com/slide1.png", "jumpUrl": "https://example.com/s1", "carouselNotes": "Banner 1" }
+              ]
+            }
+            """);
+        server.MapJson("/launcher/G143/50015_TestToken123/social/en.json", """
+            {
+              "data": [
+                {
+                  "icon": "https://cdn.example.com/icons/discord.png",
+                  "name": "Discord",
+                  "iconJumpUrl": "https://discord.gg/pgr",
+                  "qrCode": {
+                    "qrCodeUrl": "https://cdn.example.com/qr/discord.png",
+                    "qrCodeExplain": "Join Discord"
+                  }
+                }
+              ]
+            }
+            """);
+
+        using HttpClient http = CreateNoAutoDecompressHttpClient();
+        var store = new PgrPluginSettingsStore(_settingsDir);
+        PgrRegionDefinition region = CreateMockRegion(server.BaseUri.ToString());
+
+        using var media = new PgrLauncherApiMedia(region, store, http);
+        using var news = new PgrLauncherApiNews(region, store, http);
+        Assert.Equal(0, await media.InitializeAsync(CancellationToken.None));
+        Assert.Equal(0, await news.InitializeAsync(CancellationToken.None));
+
+        // Simulate CollapseLauncher's PluginLauncherApiWrapper loop across multiple consecutive loads:
+        // each iteration copies entry by value into a `using` local and calls ForceDispose() on the span.
+        for (int iteration = 0; iteration < 3; iteration++)
+        {
+            media.GetBackgroundEntries(out nint bgH, out int bgC, out bool bgD, out bool bgA);
+            Assert.True(bgA);
+            Assert.True(bgD);
+            Assert.Equal(1, bgC);
+            Assert.NotEqual(nint.Zero, bgH);
+            ConsumeAsCollapseHost<LauncherPathEntry>(bgH, bgC, bgD, e => Assert.Equal("https://cdn.example.com/bg.mp4", e.Path));
+
+            media.GetLogoOverlayEntries(out nint logoH, out int logoC, out bool logoD, out bool logoA);
+            Assert.True(logoA);
+            Assert.True(logoD);
+            Assert.Equal(1, logoC);
+            Assert.NotEqual(nint.Zero, logoH);
+            ConsumeAsCollapseHost<LauncherPathEntry>(logoH, logoC, logoD, e => Assert.Equal("https://cdn.example.com/slogan.png", e.Path));
+
+            news.GetNewsEntries(out nint nH, out int nC, out bool nD, out bool nA);
+            Assert.True(nA);
+            Assert.True(nD);
+            Assert.Equal(1, nC);
+            Assert.NotEqual(nint.Zero, nH);
+            ConsumeAsCollapseHost<LauncherNewsEntry>(nH, nC, nD, e => Assert.Equal("Patch Notes", e.Title));
+
+            news.GetCarouselEntries(out nint cH, out int cC, out bool cD, out bool cA);
+            Assert.True(cA);
+            Assert.True(cD);
+            Assert.Equal(1, cC);
+            Assert.NotEqual(nint.Zero, cH);
+            ConsumeAsCollapseHost<LauncherCarouselEntry>(cH, cC, cD, e => Assert.Equal("https://cdn.example.com/slide1.png", e.ImageUrl));
+
+            news.GetSocialMediaEntries(out nint sH, out int sC, out bool sD, out bool sA);
+            Assert.True(sA);
+            Assert.True(sD);
+            Assert.Equal(1, sC);
+            Assert.NotEqual(nint.Zero, sH);
+            ConsumeAsCollapseHost<LauncherSocialMediaEntry>(sH, sC, sD, e =>
+            {
+                Assert.Equal("Discord", e.Description);
+                Assert.Equal("https://discord.gg/pgr", e.ClickUrl);
+                Assert.Equal("https://cdn.example.com/qr/discord.png", e.QrPath);
+                Assert.Equal("Join Discord", e.QrDescription);
+            });
+        }
+
+        // Also cover fallback social links path across repeated host-style consumption + Free()/Dispose().
+        await using var fallbackServer = new MockKuroServer();
+        using var fallbackNews = new PgrLauncherApiNews(CreateMockRegion(fallbackServer.BaseUri.ToString()), store, http);
+        Assert.Equal(0, await fallbackNews.InitializeAsync(CancellationToken.None));
+
+        for (int iteration = 0; iteration < 3; iteration++)
+        {
+            fallbackNews.GetSocialMediaEntries(out nint fbH, out int fbC, out bool fbD, out bool fbA);
+            Assert.True(fbA);
+            Assert.True(fbD);
+            Assert.Equal(2, fbC);
+            ConsumeAsCollapseHost<LauncherSocialMediaEntry>(fbH, fbC, fbD, e => Assert.False(string.IsNullOrEmpty(e.ClickUrl)));
+        }
+
+        media.InvalidateCache();
+        news.InvalidateCache();
+        fallbackNews.Free();
+    }
+
+    private static void ConsumeAsCollapseHost<T>(nint handle, int count, bool isDisposable, Action<T>? inspect = null)
+        where T : unmanaged, IDisposable
+    {
+        var marshal = new PluginDisposableMemoryMarshal(handle, count, isDisposable);
+        using PluginDisposableMemory<T> memory = marshal.ToManagedSpan<T>();
+        for (int i = 0; i < memory.Length; i++)
+        {
+            using T entry = memory[i];
+            inspect?.Invoke(entry);
+        }
+    }
+
+    private static void FreeExportedSpan<T>(nint handle, int count, bool isDisposable)
+        where T : unmanaged, IDisposable =>
+        ConsumeAsCollapseHost<T>(handle, count, isDisposable);
 
     private sealed class GateHttpMessageHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> responder) : HttpMessageHandler
     {

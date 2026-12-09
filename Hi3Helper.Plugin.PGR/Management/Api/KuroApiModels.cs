@@ -344,13 +344,37 @@ internal sealed class PgrPresetUserSettings
     [JsonPropertyName("selfUpdateCdnOverride")]
     public string? SelfUpdateCdnOverride { get; set; }
 
+    [JsonPropertyName("displayMode")]
+    public string? DisplayMode { get; set; }
+
+    [JsonPropertyName("resolutionWidth")]
+    public int? ResolutionWidth { get; set; }
+
+    [JsonPropertyName("resolutionHeight")]
+    public int? ResolutionHeight { get; set; }
+
+    [JsonPropertyName("vSyncEnabled")]
+    public bool? VSyncEnabled { get; set; }
+
+    [JsonPropertyName("fpsLimitIndex")]
+    public int? FpsLimitIndex { get; set; }
+
+    [JsonPropertyName("monitorIndex")]
+    public int? MonitorIndex { get; set; }
+
     public PgrPresetUserSettings Clone() => new()
     {
         CustomLaunchArguments = CustomLaunchArguments,
         TokenOverride = TokenOverride,
         AppIdOverride = AppIdOverride,
         DiscoveryUrlOverride = DiscoveryUrlOverride,
-        SelfUpdateCdnOverride = SelfUpdateCdnOverride
+        SelfUpdateCdnOverride = SelfUpdateCdnOverride,
+        DisplayMode = DisplayMode,
+        ResolutionWidth = ResolutionWidth,
+        ResolutionHeight = ResolutionHeight,
+        VSyncEnabled = VSyncEnabled,
+        FpsLimitIndex = FpsLimitIndex,
+        MonitorIndex = MonitorIndex
     };
 }
 

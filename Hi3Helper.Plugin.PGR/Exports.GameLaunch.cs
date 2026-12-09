@@ -90,14 +90,13 @@ public partial class Exports
             return (true, Task.FromResult(false));
         }
 
-        string? customArgs = null;
+        PgrPresetUserSettings? settings = null;
         if (TryGetPgrPreset(context.PresetConfig) is PgrPresetConfigBase pgrPreset)
         {
-            PgrPresetUserSettings settings = pgrPreset.SettingsStore.GetPresetSettings(pgrPreset.Region.ProfileName);
-            customArgs = settings.CustomLaunchArguments;
+            settings = pgrPreset.SettingsStore.GetPresetSettings(pgrPreset.Region.ProfileName);
         }
 
-        string mergedArgs = PgrProcessTracker.MergeLaunchArguments(startArgument, customArgs);
+        string mergedArgs = PgrProcessTracker.BuildLaunchArguments(startArgument, settings, settings?.CustomLaunchArguments);
         return (true, LaunchInternalAsync(installDir, mergedArgs, isRunBoosted, processPriority, token));
     }
 

@@ -259,7 +259,7 @@ public sealed class SettingsAndExportsTests : IDisposable
     }
 
     [Fact]
-    public void PgrGameSettings_CreatePage_ExposesAllFourKeys_AndValidatesDiscoveryUrlOverride()
+    public void PgrGameSettings_CreatePage_ExposesDisplayLaunchAndApiKeys_AndValidatesDiscoveryUrlOverride()
     {
         var store = new PgrPluginSettingsStore(_settingsDir);
         using HttpClient httpClient = CreateNoAutoDecompressHttpClient();
@@ -267,12 +267,20 @@ public sealed class SettingsAndExportsTests : IDisposable
         var settings = new PgrGameSettings(preset);
 
         GameSettingsPage page = settings.CreatePage();
-        Assert.Equal(2, page.Sections.Count);
-        Assert.Equal("Launch", page.Sections[0].Title);
-        Assert.Equal("Kuro API Override", page.Sections[1].Title);
+        Assert.Equal(3, page.Sections.Count);
+        Assert.Equal("Display & Window", page.Sections[0].Title);
+        Assert.Equal("Launch", page.Sections[1].Title);
+        Assert.Equal("Kuro API Override", page.Sections[2].Title);
 
         List<GameSettingEntry> allEntries = page.Sections.SelectMany(s => s.Entries).ToList();
-        Assert.Equal(4, allEntries.Count);
+        Assert.Equal(11, allEntries.Count);
+        Assert.Contains(allEntries, e => e.Key == "display.mode" && e.Kind == GameSettingKind.Choice);
+        Assert.Contains(allEntries, e => e.Key == "display.resolution_preset" && e.Kind == GameSettingKind.Choice);
+        Assert.Contains(allEntries, e => e.Key == "display.custom_width" && e.Kind == GameSettingKind.Number);
+        Assert.Contains(allEntries, e => e.Key == "display.custom_height" && e.Kind == GameSettingKind.Number);
+        Assert.Contains(allEntries, e => e.Key == "display.vsync" && e.Kind == GameSettingKind.Choice);
+        Assert.Contains(allEntries, e => e.Key == "display.fps_limit" && e.Kind == GameSettingKind.Choice);
+        Assert.Contains(allEntries, e => e.Key == "display.monitor" && e.Kind == GameSettingKind.Choice);
         Assert.Contains(allEntries, e => e.Key == "launch.custom_arguments" && e.Kind == GameSettingKind.Text);
         Assert.Contains(allEntries, e => e.Key == "api.token_override" && e.Kind == GameSettingKind.Text);
         Assert.Contains(allEntries, e => e.Key == "api.app_id_override" && e.Kind == GameSettingKind.Text);
@@ -281,7 +289,7 @@ public sealed class SettingsAndExportsTests : IDisposable
         string json = GameSettingsPageSerializer.Serialize(page);
         GameSettingsPage? roundTripped = GameSettingsPageSerializer.Deserialize(json);
         Assert.NotNull(roundTripped);
-        Assert.Equal(2, roundTripped.Sections.Count);
+        Assert.Equal(3, roundTripped.Sections.Count);
 
         Assert.Throws<ArgumentException>(() => settings.SetValue("api.discovery_url_override", "not-a-valid-url"));
         Assert.Throws<ArgumentException>(() => settings.SetValue("api.discovery_url_override", "ftp://invalid.example.com"));
@@ -345,7 +353,7 @@ public sealed class SettingsAndExportsTests : IDisposable
             preset.PgrGameManager.InitializeAsync(CancellationToken.None));
 
         GameSettingsPage page = exports.CallGetGameSettingsPageCore(preset);
-        Assert.Equal("StaleToken", page.Sections[1].Entries.Single(e => e.Key == "api.token_override").Value);
+        Assert.Equal("StaleToken", page.Sections[2].Entries.Single(e => e.Key == "api.token_override").Value);
 
         exports.CallSetGameSettingValueCore(preset, "launch.custom_arguments", "-popupwindow");
         exports.CallSetGameSettingValueCore(preset, "api.token_override", "FreshToken");
